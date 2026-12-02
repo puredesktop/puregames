@@ -1,6 +1,25 @@
 * {
   box-sizing: border-box;
 }
+/* The chrome's colours (toolbars, panels, dialogs, buttons, fields) are named --g-*. In the light page they are not set, so
+   each use falls back to the green-grey it has always had; the Sepia surface palette sets them to the desk's warm paper.
+   They read the platform's Sepia tokens (declared on :root, never mapped back onto --g-*, so nothing is circular). A dark
+   theme is not affected. The games themselves (arenas, boards, tiles, previews) keep their own look: that is their content. */
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+:root[data-theme='sepia']:not([data-platform-theme='dark']) {
+  --g-ground: var(--platform-colors-bg, #f4ecd8);
+  --g-panel: var(--platform-colors-surface-subtle, #f7f0e1);
+  --g-sheet: var(--platform-colors-surface, #fcf8ef);
+  --g-hover: var(--platform-colors-surface-hover, #f1e8d4);
+  --g-selected: var(--platform-colors-surface-selected, #eadfc6);
+  --g-line: var(--platform-colors-border, #d9cbaf);
+  --g-fence: var(--platform-colors-divider, #e8dcc4);
+  --g-btn-line: #d2c3a5;
+  --g-btn-foot: #b9a888;
+  --g-ink: var(--platform-colors-text, #33260f);
+  --g-soft: var(--platform-colors-text-secondary, #5a4a30);
+  --g-faint: var(--platform-colors-text-muted, #7a6a4f);
+}
 html,
 body,
 #root {
@@ -8,10 +27,20 @@ body,
   min-height: 0;
   margin: 0;
 }
+/* The page never moves sideways when a scrollbar comes and goes, and never scrolls sideways at all: wide parts scroll
+   inside their own box. */
+html {
+  scrollbar-gutter: stable;
+}
+html,
+body {
+  max-width: 100%;
+  overflow-x: clip;
+}
 body {
   font: 13px var(--platform-typography-font-family, system-ui);
-  color: #243b39;
-  background: #eef1ec;
+  color: var(--g-ink, #243b39);
+  background: var(--g-ground, #eef1ec);
 }
 #root {
   display: flex;
@@ -23,16 +52,16 @@ input {
   font: inherit;
 }
 button {
-  border: 1px solid #cbd5ce;
-  background: #fff;
-  color: #28473f;
+  border: 1px solid var(--g-btn-line, #cbd5ce);
+  background: var(--g-sheet, #fff);
+  color: var(--g-ink, #28473f);
   border-radius: 6px;
   padding: 7px 11px;
   cursor: pointer;
   white-space: nowrap;
 }
 button:hover:not(:disabled) {
-  background: #e4ece6;
+  background: var(--g-hover, #e4ece6);
 }
 button:disabled {
   opacity: 0.4;
@@ -44,8 +73,8 @@ input:focus-visible {
   outline-offset: 2px;
 }
 button[aria-pressed="true"] {
-  background: #dbe8dd;
-  border-color: #99b49e;
+  background: var(--g-selected, #dbe8dd);
+  border-color: var(--g-btn-foot, #99b49e);
 }
 .primary {
   background: #2c6150;
@@ -65,7 +94,7 @@ button[aria-pressed="true"] {
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  background: #edf1ec;
+  background: var(--g-ground, #edf1ec);
 }
 .software {
   display: flex;
@@ -82,22 +111,23 @@ button[aria-pressed="true"] {
   justify-content: space-between;
   gap: 16px;
   padding: 9px 16px;
-  border-bottom: 1px solid #ccd7ce;
-  background: #f7f9f5;
+  border-bottom: 1px solid var(--g-line, #ccd7ce);
+  background: var(--g-sheet, #f7f9f5);
 }
 .game-title {
   display: flex;
   align-items: center;
   gap: 13px;
   white-space: nowrap;
+  min-width: 0;
 }
 .game-title strong {
   font-size: 14px;
 }
 .game-title > span {
   font-size: 11px;
-  color: #718075;
-  border-left: 1px solid #d1dad1;
+  color: var(--g-faint, #718075);
+  border-left: 1px solid var(--g-line, #d1dad1);
   padding-left: 13px;
 }
 .toolbar-actions {
@@ -131,7 +161,7 @@ button[aria-pressed="true"] {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: #e5ebe4;
+  background: var(--g-ground, #e5ebe4);
   overflow: hidden;
 }
 .arena-wrap {
@@ -233,7 +263,7 @@ button[aria-pressed="true"] {
   justify-content: center;
   gap: 20px;
   font-size: 10px;
-  color: #6c7b70;
+  color: var(--g-faint, #6c7b70);
   white-space: nowrap;
 }
 .control-strip > span {
@@ -244,24 +274,25 @@ button[aria-pressed="true"] {
 kbd {
   font-family: inherit;
   font-size: 10px;
-  border: 1px solid #becbc0;
-  background: #f7f9f4;
+  border: 1px solid var(--g-line, #becbc0);
+  background: var(--g-sheet, #f7f9f4);
   border-radius: 3px;
   padding: 1px 4px;
   margin-right: 2px;
 }
 .players-panel {
   min-height: 0;
+  min-width: 0;
   overflow: auto;
   padding: 18px;
-  background: #f8faf6;
-  border-left: 1px solid #ccd7ce;
+  background: var(--g-panel, #f8faf6);
+  border-left: 1px solid var(--g-line, #ccd7ce);
 }
 .section-heading {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  color: #809080;
+  color: var(--g-faint, #809080);
   font-size: 11px;
 }
 .section-label {
@@ -269,7 +300,7 @@ kbd {
   letter-spacing: 1px;
   font-weight: 600;
   text-transform: uppercase;
-  color: #627968;
+  color: var(--g-soft, #627968);
 }
 .players {
   list-style: none;
@@ -281,7 +312,7 @@ kbd {
   align-items: center;
   gap: 9px;
   padding: 12px 0;
-  border-bottom: 1px solid #e1e8df;
+  border-bottom: 1px solid var(--g-fence, #e1e8df);
 }
 .players b {
   font-size: 12px;
@@ -289,7 +320,7 @@ kbd {
 }
 .players small {
   display: block;
-  color: #809080;
+  color: var(--g-faint, #809080);
   font-size: 10px;
   margin-top: 4px;
 }
@@ -321,7 +352,7 @@ kbd {
 }
 .setting-section {
   padding: 18px 0 12px;
-  border-top: 1px solid #dfe6db;
+  border-top: 1px solid var(--g-fence, #dfe6db);
   margin-top: 20px;
 }
 .choice-row {
@@ -338,11 +369,11 @@ kbd {
 .rules p {
   font-size: 11px;
   line-height: 1.7;
-  color: #788575;
+  color: var(--g-faint, #788575);
   margin: 12px 0;
 }
 .rules {
-  border-top: 1px solid #dfe6db;
+  border-top: 1px solid var(--g-fence, #dfe6db);
   padding-top: 18px;
   margin-top: 24px;
 }
@@ -358,7 +389,7 @@ details {
   font-size: 11px;
   margin-top: 18px;
   padding-top: 14px;
-  border-top: 1px solid #dfe6db;
+  border-top: 1px solid var(--g-fence, #dfe6db);
   line-height: 1.7;
 }
 summary {
@@ -371,14 +402,14 @@ code {
 .game-statusbar {
   height: 27px;
   flex: none;
-  border-top: 1px solid #ccd7ce;
+  border-top: 1px solid var(--g-line, #ccd7ce);
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding: 0 16px;
   font-size: 10px;
-  color: #718371;
-  background: #f4f7f1;
+  color: var(--g-faint, #718371);
+  background: var(--g-panel, #f4f7f1);
 }
 .notice {
   padding: 10px 16px;
@@ -400,6 +431,7 @@ code {
   overflow: auto;
   padding: 20px;
   flex: 1;
+  min-width: 0;
 }
 .rooms-heading {
   display: flex;
@@ -419,8 +451,8 @@ code {
 }
 .panel {
   padding: 18px;
-  background: #f8faf6;
-  border: 1px solid #cbd7cd;
+  background: var(--g-panel, #f8faf6);
+  border: 1px solid var(--g-line, #cbd7cd);
   border-radius: 8px;
 }
 .panel h3 {
@@ -443,17 +475,19 @@ code {
   display: block;
   width: 100%;
   padding: 9px;
-  border: 1px solid #c3d1c6;
+  border: 1px solid var(--g-btn-line, #c3d1c6);
   border-radius: 5px;
   margin-top: 8px;
+  background: var(--g-sheet, field);
+  color: var(--g-ink, fieldtext);
 }
 .empty-state {
   padding: 25px;
-  color: #778975;
+  color: var(--g-faint, #778975);
   font-size: 12px;
 }
 .software:fullscreen {
-  background: #e5ebe4;
+  background: var(--g-ground, #e5ebe4);
   width: 100vw;
   height: 100vh;
 }
@@ -471,8 +505,8 @@ code {
   width: min(440px, 100%);
   max-height: 90%;
   overflow: auto;
-  background: #f8faf6;
-  border: 1px solid #c1cfc1;
+  background: var(--g-panel, #f8faf6);
+  border: 1px solid var(--g-line, #c1cfc1);
   border-radius: 10px;
   box-shadow: 0 24px 70px #10281d40;
   padding: 22px;
@@ -499,7 +533,7 @@ code {
 .play-dialog p {
   font-size: 12px;
   line-height: 1.6;
-  color: #71836e;
+  color: var(--g-faint, #71836e);
 }
 .play-dialog .secondary {
   width: 100%;
@@ -509,19 +543,19 @@ code {
   text-align: left;
 }
 .join-divider {
-  border-top: 1px solid #ccd7ce;
+  border-top: 1px solid var(--g-line, #ccd7ce);
   margin-top: 20px;
   padding-top: 16px;
   font-size: 12px;
-  color: #52685a;
+  color: var(--g-soft, #52685a);
 }
 .team-picker > input {
   width: 100%;
   padding: 10px;
-  border: 1px solid #c9d5c7;
+  border: 1px solid var(--g-btn-line, #c9d5c7);
   border-radius: 6px;
-  background: #fff;
-  color: #20362c;
+  background: var(--g-sheet, #fff);
+  color: var(--g-ink, #20362c);
 }
 .teammate-list {
   max-height: 240px;
@@ -534,7 +568,7 @@ code {
   gap: 10px;
   padding: 10px 6px;
   cursor: pointer;
-  border-bottom: 1px solid #dce4d9;
+  border-bottom: 1px solid var(--g-fence, #dce4d9);
 }
 .teammate input {
   accent-color: #224f40;
@@ -563,9 +597,11 @@ code {
 .invite-code {
   width: 100%;
   padding: 8px;
-  border: 1px solid #c9d5c7;
+  border: 1px solid var(--g-btn-line, #c9d5c7);
   border-radius: 5px;
   font: 12px monospace;
+  background: var(--g-sheet, field);
+  color: var(--g-ink, fieldtext);
 }
 .advanced {
   margin-top: 18px;
@@ -580,7 +616,7 @@ code {
 }
 .inline-label {
   font-size: 11px;
-  color: #73836f;
+  color: var(--g-faint, #73836f);
   margin: 15px 0 6px;
   display: block;
 }
@@ -623,7 +659,7 @@ code {
   .players-panel {
     overflow: visible;
     border-left: 0;
-    border-top: 1px solid #ccd7ce;
+    border-top: 1px solid var(--g-line, #ccd7ce);
     flex: none;
   }
   .arena-wrap {
@@ -666,7 +702,7 @@ code {
 }
 .arena-actions span {
   font-size: 11px;
-  color: #627968;
+  color: var(--g-soft, #627968);
 }
 
 .game-library {
@@ -768,7 +804,7 @@ code {
   align-items: center;
   gap: 7px;
   font-size: 10px;
-  color: #687a68;
+  color: var(--g-faint, #687a68);
   padding: 12px 8px;
 }
 .library-connection i,
@@ -971,17 +1007,17 @@ code {
 }
 .seat-connector {
   font-size: 12px;
-  color: #8a9786;
+  color: var(--g-faint, #8a9786);
 }
 .seat-caption {
   font-size: 11px;
-  color: #526951;
+  color: var(--g-soft, #526951);
   margin-left: 3px;
 }
 .seat-caption small {
   display: block;
   font-size: 10px;
-  color: #8a9583;
+  color: var(--g-faint, #8a9583);
   margin-top: 4px;
 }
 .library-launch {
@@ -1024,11 +1060,11 @@ code {
   display: flex;
   align-items: center;
   gap: 23px;
-  border-top: 1px solid #d9e0d4;
+  border-top: 1px solid var(--g-fence, #d9e0d4);
   padding: 17px 0 0;
   margin-top: 28px;
   font-size: 10px;
-  color: #7c8877;
+  color: var(--g-faint, #7c8877);
 }
 .library-shortcuts > span {
   display: flex;
@@ -1491,7 +1527,7 @@ code {
 }
 .live-score small {
   font-size: 9px;
-  color: #7c8979;
+  color: var(--g-faint, #7c8979);
   margin: 1px 0 0;
 }
 .players li > div {
@@ -2229,7 +2265,7 @@ code {
   .word-surface + .players-panel {
     overflow: visible;
     border-left: 0;
-    border-top: 1px solid #ccd7ce;
+    border-top: 1px solid var(--g-line, #ccd7ce);
     flex: none;
   }
   .word-surface + .players-panel .players {
@@ -2390,8 +2426,8 @@ code {
   align-items: center;
   gap: 20px;
   padding: 22px;
-  border: 1px solid #c8d7ce;
-  background: #f9fbf8;
+  border: 1px solid var(--g-line, #c8d7ce);
+  background: var(--g-panel, #f9fbf8);
   border-radius: 10px;
 }
 .active-game-content {
@@ -2411,7 +2447,7 @@ code {
 .match-status {
   font-size: 11px;
   text-transform: capitalize;
-  border: 1px solid #c8d7ce;
+  border: 1px solid var(--g-line, #c8d7ce);
   padding: 4px 9px;
   border-radius: 20px;
 }
@@ -2430,14 +2466,14 @@ code {
 .matchup small {
   font-size: 10px;
   margin-left: 5px;
-  color: #61766b;
+  color: var(--g-faint, #61766b);
 }
 .matchup .away {
   opacity: 0.6;
 }
 .versus {
   font-size: 11px;
-  color: #76867e;
+  color: var(--g-faint, #76867e);
 }
 .active-mark {
   width: 52px;
@@ -2477,5 +2513,61 @@ code {
   }
   .active-mark {
     flex-shrink: 0;
+  }
+}
+
+/* Narrow windows (to 390px): the toolbar wraps rather than clipping, side-by-side panels stack, nothing pushes the page
+   sideways. The games' own boards keep their layouts above. */
+@media (max-width: 768px) {
+  .game-toolbar {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+  .game-title {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+  .toolbar-actions {
+    justify-content: flex-start;
+    min-width: 0;
+  }
+  .room-layout,
+  .library-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .library-workspace > *,
+  .active-games > * {
+    min-width: 0;
+  }
+}
+@media (max-width: 480px) {
+  .dialog-shade {
+    padding: 10px;
+  }
+  .play-dialog {
+    max-height: 100%;
+    padding: 16px;
+  }
+  .game-entry {
+    min-width: 0;
+  }
+}
+/* Touch: on a coarse pointer every control in the chrome is at least 44px to press and text fields are 16px (no zoom on
+   focus). A narrow window does the same, except held in a page (compact-in-room.css), where a desktop mouse keeps the
+   held density. Desktop keeps its density, and the games' own controls keep theirs. */
+@media (pointer: coarse) {
+  :is(.game-toolbar, .players-panel, .play-dialog, .notice, .arena-actions, .games-library, .games-held, .active-games, .active-empty, .rooms-workspace, .empty-state) :is(button, input:not([type='checkbox'], [type='radio'], [type='range'])) {
+    min-height: 44px;
+  }
+  :is(.players-panel, .play-dialog, .rooms-workspace) input:not([type='checkbox'], [type='radio'], [type='range']) {
+    font-size: 16px;
+  }
+}
+@media (max-width: 768px) {
+  :is(.game-toolbar, .players-panel, .play-dialog, .notice, .arena-actions, .games-library, .games-held, .active-games, .active-empty, .rooms-workspace, .empty-state) :is(button, input:not([type='checkbox'], [type='radio'], [type='range'])):not([data-compact-room] *) {
+    min-height: 44px;
+  }
+  :is(.players-panel, .play-dialog, .rooms-workspace) input:not([type='checkbox'], [type='radio'], [type='range']):not([data-compact-room] *) {
+    font-size: 16px;
   }
 }

@@ -10,9 +10,27 @@ html[data-held-in-room]:has([data-compact-room])[data-platform-theme='dark'] {
 /* PureGames held inside a page (useCopyRole): a short list of the games, then the game itself, fit to the frame. The frame
    carries data-compact-room only then, and every rule here starts from it. The games keep their own look: that is their content. */
 
+/* The held chrome's colours, named once so the Sepia palette below can restate them. */
 [data-compact-room] {
-  background: light-dark(#ffffff, #1c1c1c);
-  color: light-dark(#1b1d21, #ededed);
+  --g-held-sheet: light-dark(#ffffff, #1c1c1c);
+  --g-held-ink: light-dark(#1b1d21, #ededed);
+  --g-held-soft: light-dark(#565a62, #bdbdbd);
+  --g-held-line: light-dark(#dde1e7, #3a3a3a);
+  --g-held-btn-line: light-dark(#cdd1d7, #4a4a4a);
+  --g-held-hover: light-dark(#f5f6f8, #272727);
+  background: var(--g-held-sheet);
+  color: var(--g-held-ink);
+}
+/* Sepia surface palette: the same flat sheet in the desk's warm paper. The platform's Sepia tokens come first, warm
+   fallbacks after; a dark theme keeps the held greys. */
+[data-compact-room]:is(:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) *),
+[data-compact-room]:is(:root[data-theme='sepia']:not([data-platform-theme='dark']) *) {
+  --g-held-sheet: var(--platform-colors-surface, #fcf8ef);
+  --g-held-ink: var(--platform-colors-text, #33260f);
+  --g-held-soft: var(--platform-colors-text-secondary, #5a4a30);
+  --g-held-line: var(--platform-colors-border, #d9cbaf);
+  --g-held-btn-line: var(--platform-colors-border, #d9cbaf);
+  --g-held-hover: var(--platform-colors-surface-hover, #f1e8d4);
 }
 [data-compact-room] > header {
   display: none !important;
@@ -21,16 +39,22 @@ html[data-held-in-room]:has([data-compact-room]),
 html[data-held-in-room]:has([data-compact-room]) body {
   background: light-dark(#ffffff, #1c1c1c);
 }
+html[data-held-in-room]:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+html[data-held-in-room]:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) body,
+html[data-held-in-room]:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']),
+html[data-held-in-room]:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) body {
+  background: var(--platform-colors-surface, #fcf8ef);
+}
 [data-compact-room] .game-viewport {
-  background: light-dark(#ffffff, #1c1c1c);
+  background: var(--g-held-sheet);
 }
 /* The toolbar is a thin line: back to the games, and the game's name. Full screen and invites are in the full app. */
 [data-compact-room] .game-toolbar {
   min-height: 0;
   padding: 4px 12px;
-  border-bottom: 1px solid light-dark(#dde1e7, #3a3a3a);
-  background: light-dark(#ffffff, #1c1c1c);
-  color: light-dark(#1b1d21, #ededed);
+  border-bottom: 1px solid var(--g-held-line);
+  background: var(--g-held-sheet);
+  color: var(--g-held-ink);
 }
 [data-compact-room] .toolbar-actions {
   display: none;
@@ -41,17 +65,17 @@ html[data-held-in-room]:has([data-compact-room]) body {
 [data-compact-room] .game-title button {
   height: 24px;
   padding: 0 8px;
-  border: 1px solid light-dark(#cdd1d7, #4a4a4a);
+  border: 1px solid var(--g-held-btn-line);
   border-radius: 3px;
-  background: light-dark(#ffffff, #1c1c1c);
-  color: light-dark(#1b1d21, #ededed);
+  background: var(--g-held-sheet);
+  color: var(--g-held-ink);
   font-size: 12px;
   box-shadow: none;
 }
 [data-compact-room] .game-title strong {
   font-size: 13px;
   font-weight: 600;
-  color: light-dark(#1b1d21, #ededed);
+  color: var(--g-held-ink);
 }
 [data-compact-room] .game-title > span {
   display: none;
@@ -72,16 +96,16 @@ html[data-held-in-room]:has([data-compact-room]) body {
   margin: 0 0 6px;
   font-size: 12px;
   font-weight: 500;
-  color: light-dark(#565a62, #bdbdbd);
+  color: var(--g-held-soft);
 }
 [data-compact-room] .games-held ul {
   margin: 0;
   padding: 0;
   list-style: none;
-  border-top: 1px solid light-dark(#dde1e7, #3a3a3a);
+  border-top: 1px solid var(--g-held-line);
 }
 [data-compact-room] .games-held li {
-  border-bottom: 1px solid light-dark(#dde1e7, #3a3a3a);
+  border-bottom: 1px solid var(--g-held-line);
 }
 [data-compact-room] .games-held li button {
   display: flex;
@@ -99,14 +123,14 @@ html[data-held-in-room]:has([data-compact-room]) body {
   cursor: pointer;
 }
 [data-compact-room] .games-held li button:hover {
-  background: light-dark(#f5f6f8, #272727);
+  background: var(--g-held-hover);
 }
 [data-compact-room] .games-held li b {
   font-weight: 500;
 }
 [data-compact-room] .games-held li span {
   font-size: 12px;
-  color: light-dark(#565a62, #bdbdbd);
+  color: var(--g-held-soft);
 }
 /* The game's status line: the frame is short, and the game says what it needs to. */
 [data-compact-room] .game-statusbar {
