@@ -1,5 +1,7 @@
 import { VectorArena } from "./VectorArena.jsx";
 import { newVector } from "./lib/vector-wake.mjs";
+import { QuizArena } from "./QuizArena.jsx";
+import "./quiz.css";
 import { HalloweenArena } from "./HalloweenArena.jsx";
 import { newHalloween } from "./lib/halloween.mjs";
 import "./halloween.css";
@@ -56,9 +58,33 @@ const initial = (requestedGame = "vector") => {
 };
 const ROOT = "/Workspace/Games";
 const title = "Team game";
+function readLaunchParams() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const requested = params.get("game") || "";
+    const mode = params.get("mode") || "";
+    const demo = params.get("demo") || "";
+    if (requested && isAvailableGame(requested)) {
+      return { game: requested, mode, demo };
+    }
+  } catch {
+    // Ignore restricted location environments
+  }
+  return { game: "", mode: "", demo: "" };
+}
 function App({ copy }) {
-  const [screen, setScreen] = useState("library"),
-    [local, setLocal] = useState(initial),
+  const launch = useRef(null);
+  if (!launch.current) launch.current = readLaunchParams();
+  const [screen, setScreen] = useState(() =>
+      launch.current.game ? "table" : "library"
+    ),
+    [local, setLocal] = useState(() => {
+      const base = initial(launch.current.game || "vector");
+      if (launch.current.game === "quiz" && launch.current.mode === "poll") {
+        return { ...base, arena: "islands" };
+      }
+      return base;
+    }),
     [remote, setRemote] = useState(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
@@ -84,6 +110,7 @@ function App({ copy }) {
     remote?.peers ||
     new Map(local.seats.filter((p) => !p.bot).map((p) => [p.id, p]));
   const vector = s.game === "vector",
+    quiz = s.game === "quiz",
     halloween = s.game === "halloween",
     solo = isSoloGame(s.game),
     letters = s.game === "letters",
@@ -210,7 +237,7 @@ function App({ copy }) {
     }
   };
   useEffect(() => {
-    if (remote || screen !== "table") return;
+    if (remote || screen !== "table" || local.game === "quiz") return;
     const timer = setInterval(
       () =>
         setLocal((v) => {
@@ -221,7 +248,7 @@ function App({ copy }) {
       100
     );
     return () => clearInterval(timer);
-  }, [remote, screen]);
+  }, [remote, screen, local.game]);
   useEffect(() => () => connection.current?.close(), []);
   useEffect(() => {
     if (s.phase === "playing" && !s.paused) focusArena();
@@ -324,7 +351,7 @@ function App({ copy }) {
     setInvite(mode);
   }
   async function playNow() {
-    if ((solo || vector) && !remote) {
+    if ((solo || vector || quiz) && !remote) {
       action({ type: s.phase === "finished" ? "rematch" : "start" });
       focusArena();
     } else if (remote) {
@@ -384,6 +411,8 @@ function App({ copy }) {
       className={`game-viewport software ${
         vector
           ? "vector-mode"
+          : quiz
+          ? "quiz-mode"
           : letters
           ? "letters-mode"
           : tether
@@ -430,7 +459,15 @@ function App({ copy }) {
           </strong>
           {screen === "table" && (
             <span>
-              {remote ? "Team game" : solo ? "Solo game" : "Local game"}
+              {remote
+                ? quiz
+                  ? "Live Yjs room"
+                  : "Team game"
+                : quiz
+                ? "Offline demo"
+                : solo
+                ? "Solo game"
+                : "Local game"}
             </span>
           )}
         </div>
@@ -601,6 +638,19 @@ function App({ copy }) {
           onPause={togglePause}
           onPlay={playNow}
           onLobby={() => action({ type: "lobby" })}
+        />
+      ) : quiz ? (
+        <QuizArena
+          remoteDoc={remote?.doc || null}
+          remote={Boolean(remote)}
+          code={code}
+          id={id}
+          peers={peers}
+          hostControls={hostControls}
+          connected={connected}
+          initialArena={s.arena}
+          initialDemo={launch.current?.demo || ""}
+          onInvite={server ? () => showInvite("team") : null}
         />
       ) : halloween ? (
         <HalloweenArena

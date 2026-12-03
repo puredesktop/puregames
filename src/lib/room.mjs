@@ -1,7 +1,7 @@
 import { newVector, stepVector } from "./vector-wake.mjs";
 import { newHalloween, stepHalloween, halloweenCommand } from "./halloween.mjs";
 export const canPlayAlone = (game) =>
-  ["letters", "halloween", "vector"].includes(game);
+  ["letters", "halloween", "vector", "quiz"].includes(game);
 export const isSoloGame = (game) => ["letters"].includes(game);
 import { newLetters, stepLetters, letterCommand } from "./letters.mjs";
 import { newTether, stepTether, tetherCommand } from "./tether.mjs";
@@ -12,6 +12,11 @@ import { newOrbit, stepOrbit, orbitBot } from "./orbit.mjs";
 import { newRace, step, steer } from "./trails.mjs";
 const engines = {
   vector: { create: newVector, step: stepVector, bot: () => undefined },
+  quiz: {
+    create: () => ({ kind: "quiz", players: [], done: false }),
+    step: (b) => b,
+    bot: () => undefined,
+  },
   halloween: {
     create: newHalloween,
     step: stepHalloween,
@@ -63,9 +68,9 @@ export function command(s, actor, action, host, present) {
   } else if (
     action.type === "join" &&
     !isSoloGame(s.game) &&
-    s.phase === "lobby" &&
+    (s.phase === "lobby" || s.game === "quiz") &&
     seat < 0 &&
-    s.seats.length < CAPACITY &&
+    s.seats.length < (s.game === "quiz" ? 50 : CAPACITY) &&
     present.has(actor)
   ) {
     next = {
@@ -84,7 +89,7 @@ export function command(s, actor, action, host, present) {
     next = { ...s, seats: s.seats.filter((p) => p.id !== actor) };
   } else if (
     action.type === "bot" &&
-    !["halloween", "vector"].includes(s.game) &&
+    !["halloween", "vector", "quiz"].includes(s.game) &&
     !isSoloGame(s.game) &&
     admin &&
     s.phase === "lobby" &&
@@ -114,7 +119,7 @@ export function command(s, actor, action, host, present) {
     admin &&
     s.phase === "lobby" &&
     Object.hasOwn(engines, action.game) &&
-    (!["halloween", "vector"].includes(action.game) ||
+    (!["halloween", "vector", "quiz"].includes(action.game) ||
       s.seats.every((p) => !p.bot)) &&
     (!isSoloGame(action.game) || (s.seats.length === 1 && !s.seats[0].bot))
   ) {
@@ -132,7 +137,7 @@ export function command(s, actor, action, host, present) {
     (s.phase === "lobby" || s.phase === "finished") &&
     (canPlayAlone(s.game) ? s.seats.length >= 1 : s.seats.length >= 2) &&
     (!isSoloGame(s.game) || (s.seats.length === 1 && !s.seats[0].bot)) &&
-    (!["halloween", "vector"].includes(s.game) ||
+    (!["halloween", "vector", "quiz"].includes(s.game) ||
       s.seats.every((p) => !p.bot)) &&
     s.seats.every((p) => p.bot || present.has(p.id))
   ) {
@@ -148,6 +153,7 @@ export function command(s, actor, action, host, present) {
         "letters",
         "halloween",
         "vector",
+        "quiz",
       ].includes(s.game)
         ? 0
         : 30,
@@ -171,6 +177,7 @@ export function command(s, actor, action, host, present) {
         "letters",
         "halloween",
         "vector",
+        "quiz",
       ].includes(s.game)
         ? 0
         : 30,
@@ -212,12 +219,12 @@ export function command(s, actor, action, host, present) {
   return next ? { ...next, revision: s.revision + 1 } : s;
 }
 export function advance(s, inputs = {}) {
-  if (s.phase !== "playing" || s.paused) return s;
+  if (s.phase !== "playing" || s.paused || s.game === "quiz") return s;
   if (s.countdown > 0)
     return { ...s, countdown: s.countdown - 1, revision: s.revision + 1 };
   const turns = {};
   s.seats.forEach((p, i) => {
-    if (s.board.players[i].alive)
+    if (s.board.players[i]?.alive)
       turns[i] = p.bot
         ? engines[s.game].bot(s.board, i)
         : ["words", "noir", "tether", "letters", "halloween"].includes(
@@ -251,7 +258,8 @@ function finishBoard(s, board) {
 }
 
 export function pauseForDisconnect(s, present) {
-  return s.phase === "playing" &&
+  return s.game !== "quiz" &&
+    s.phase === "playing" &&
     !s.paused &&
     s.seats.some((p) => !p.bot && !present.has(p.id))
     ? { ...s, paused: true, revision: s.revision + 1 }

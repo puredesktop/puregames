@@ -1,0 +1,1285 @@
+import * as Y from "yjs";
+import { AVATAR_COLORS, DEMO_PARTICIPANTS, getQuizPack } from "./quiz-packs.mjs";
+
+export const QUIZ_PHASES = ["lobby", "active", "locked", "revealed", "leaderboard"];
+export const QUIZ_MODES = ["quiz", "poll"];
+export const OPTION_LABELS = ["A", "B", "C", "D", "E", "F"];
+export const SPEED_BONUS_MAX = 50;
+
+export function generateRoomCode(seed) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  if (typeof seed === "string" && /^[A-Z0-9]{4,12}$/i.test(seed.trim())) {
+    return seed.trim().toUpperCase().slice(0, 8);
+  }
+  let out = "";
+  const buf = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < buf.length; i++) buf[i] = Math.floor(Math.random() * 256);
+  }
+  for (let i = 0; i < buf.length; i++) {
+    out += alphabet[buf[i] % alphabet.length];
+  }
+  return out;
+}
+
+export function normalizeQuestion(raw, index = 0, mode = "quiz") {
+  const id =
+    typeof raw?.id === "string" && raw.id.trim()
+      ? raw.id.trim()
+      : `q-${index + 1}-${Math.random().toString(36).slice(2, 7)}`;
+  const prompt = String(raw?.prompt ?? "").trim() || `Question ${index + 1}`;
+  const rawOptions = Array.isArray(raw?.options)
+    ? raw.options.map((o) => String(o ?? "").trim()).filter(Boolean)
+    : [];
+  const options =
+    rawOptions.length >= 2
+      ? rawOptions.slice(0, 6)
+      : [...rawOptions, "Option A", "Option B"].slice(0, Math.max(2, rawOptions.length));
+  const rawCorrect = raw?.correctIndex;
+  const hasValidCorrect =
+    Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < options.length;
+  const correctIndex = hasValidCorrect ? rawCorrect : mode === "quiz" ? null : null;
+  const multiSelect = Boolean(raw?.multiSelect);
+  const points =
+    Number.isFinite(raw?.points) && raw.points >= 0
+      ? Math.round(raw.points)
+      : mode === "quiz"
+      ? 100
+      : 0;
+  const explanation = String(raw?.explanation ?? "").trim();
+  return { id, prompt, options, correctIndex, multiSelect, points, explanation };
+}
+
+export function responseKey(roundSeq, questionId, participantId) {
+  return `${roundSeq}::${questionId}::${participantId}`;
+}
+
+export function revealedKey(roundSeq, questionId) {
+  return `${roundSeq}::${questionId}`;
+}
+
+export function pickAvatarColor(id) {
+  let hash = 0;
+  const str = String(id || "p");
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
+
+export function parseQuestionsFromMarkdown(text, defaultMode = "quiz") {
+  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+  let title = "";
+  const blocks = [];
+  let current = null;
+  const warnings = [];
+
+  const flush = () => {
+    if (!current) return;
+    blocks.push(current);
+    current = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+
+    // Top-level H1 pack title before first question
+    if (/^#\s+/.test(trimmed) && !current && blocks.length === 0 && !title) {
+      title = trimmed.replace(/^#\s+/, "").trim();
+      continue;
+    }
+
+    // Explanation blockquote attached to current question
+    if (/^>\s*/.test(trimmed)) {
+      if (current) {
+        const exp = trimmed.replace(/^>\s*/, "").trim();
+        current.explanation = current.explanation
+          ? `${current.explanation} ${exp}`
+          : exp;
+      }
+      continue;
+    }
+
+    // Option bullet: -, *, +, or a) / A.
+    const bulletMatch = trimmed.match(/^(?:[-*+]|[A-Fa-f][.)])\s+(.*)$/);
+    if (bulletMatch && current) {
+      let optText = bulletMatch[1].trim();
+      let markedCorrect = false;
+
+      if (/^\[[xX]\]\s*/.test(optText)) {
+        markedCorrect = true;
+        optText = optText.replace(/^\[[xX]\]\s*/, "").trim();
+      } else if (/^\[\s\]\s*/.test(optText)) {
+        optText = optText.replace(/^\[\s\]\s*/, "").trim();
+      }
+
+      if (/\(correct\)\s*$/i.test(optText)) {
+        markedCorrect = true;
+        optText = optText.replace(/\s*\(correct\)\s*$/i, "").trim();
+      } else if (/^\*([^*]+)\*$/.test(optText)) {
+        markedCorrect = true;
+        optText = optText.replace(/^\*([^*]+)\*$/, "$1").trim();
+      } else if (/\s+\*$/.test(optText)) {
+        markedCorrect = true;
+        optText = optText.replace(/\s+\*$/, "").trim();
+      }
+
+      if (optText) {
+        const optIndex = current.options.length;
+        if (optIndex < 6) {
+          current.options.push(optText);
+          if (markedCorrect) current.correctIndices.push(optIndex);
+        } else {
+          warnings.push(`Question "${current.prompt.slice(0, 40)}" exceeded 6 options; extras ignored.`);
+        }
+      }
+      continue;
+    }
+
+    // New question heading: ##, ###, numbered "1.", "Q1:", "Q:"
+    const headingMatch = trimmed.match(/^(?:#{2,4}\s+|\d+[.)]\s+|Q\d*\s*[:.)-]\s*)(.+)$/i);
+    if (headingMatch) {
+      flush();
+      let prompt = headingMatch[1].trim();
+      const multiSelect = /\[multi(?:[- ]?select)?\]/i.test(prompt);
+      prompt = prompt.replace(/\s*\[multi(?:[- ]?select)?\]/gi, "").trim();
+      current = { prompt, options: [], correctIndices: [], multiSelect, explanation: "" };
+      continue;
+    }
+
+    // Bare line ending with ? starts a new question
+    if (trimmed.endsWith("?") || !current) {
+      flush();
+      let prompt = trimmed;
+      const multiSelect = /\[multi(?:[- ]?select)?\]/i.test(prompt);
+      prompt = prompt.replace(/\s*\[multi(?:[- ]?select)?\]/gi, "").trim();
+      current = { prompt, options: [], correctIndices: [], multiSelect, explanation: "" };
+      continue;
+    }
+
+    // Continuation line for question prompt if no options yet
+    if (current && current.options.length === 0) {
+      current.prompt = `${current.prompt} ${trimmed}`;
+    }
+  }
+  flush();
+
+  const questions = [];
+  blocks.forEach((b, idx) => {
+    if (b.options.length < 2) {
+      warnings.push(
+        `Skipped "${b.prompt.slice(0, 48)}" — needs at least 2 bullet options (found ${b.options.length}).`
+      );
+      return;
+    }
+    const isQuiz = defaultMode === "quiz";
+    const correctIndex = b.correctIndices.length > 0 ? b.correctIndices[0] : null;
+    if (isQuiz && correctIndex === null) {
+      warnings.push(
+        `Question ${questions.length + 1} ("${b.prompt.slice(0, 40)}") has no [x] correct answer marked.`
+      );
+    }
+    questions.push({
+      id: `notes-${idx + 1}-${Math.random().toString(36).slice(2, 6)}`,
+      prompt: b.prompt,
+      options: b.options,
+      correctIndex: isQuiz ? correctIndex : null,
+      multiSelect: b.multiSelect || (!isQuiz && b.correctIndices.length > 1),
+      points: isQuiz ? 100 : 0,
+      explanation: b.explanation,
+    });
+  });
+
+  if (questions.length === 0 && warnings.length === 0) {
+    warnings.push("No questions found. Use numbered lines followed by `- option` bullets.");
+  }
+
+  return {
+    title: title || "Custom Notes Deck",
+    questions,
+    warnings,
+  };
+}
+
+export function computeRemainingSeconds(meta, nowMs = Date.now()) {
+  const duration = Number(meta?.timerSeconds) || 0;
+  if (duration <= 0) return null;
+  if (meta.phase === "lobby" || meta.phase === "leaderboard") return duration;
+  const startedAt = Number(meta.questionStartedAt);
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return duration;
+  const referenceNow =
+    (meta.phase === "locked" || meta.phase === "revealed") &&
+    Number.isFinite(meta.questionLockedAt) &&
+    meta.questionLockedAt > 0
+      ? meta.questionLockedAt
+      : nowMs;
+  const elapsedMs = Math.max(0, referenceNow - startedAt);
+  const remainingMs = Math.max(0, duration * 1000 - elapsedMs);
+  return Math.ceil(remainingMs / 1000);
+}
+
+export function apportionPercentages(counts) {
+  const total = counts.reduce((sum, c) => sum + c, 0);
+  if (total <= 0) return counts.map(() => 0);
+  const exact = counts.map((c) => (c / total) * 100);
+  const floors = exact.map((v) => Math.floor(v));
+  let remainder = 100 - floors.reduce((sum, v) => sum + v, 0);
+  const order = exact
+    .map((v, index) => ({ index, frac: v - floors[index] }))
+    .sort((a, b) => b.frac - a.frac || a.index - b.index);
+  for (let i = 0; i < remainder; i++) {
+    floors[order[i % order.length].index] += 1;
+  }
+  return floors;
+}
+
+export function computeTally({
+  question,
+  participants = [],
+  responses = [],
+  mode = "quiz",
+  revealed = false,
+  allowMultiChoice = false,
+}) {
+  if (!question) {
+    return {
+      questionId: null,
+      respondentCount: 0,
+      participantCount: participants.length,
+      responseRate: 0,
+      totalSelections: 0,
+      isMultiChoice: false,
+      options: [],
+      participantStatus: participants.map((p) => ({
+        ...p,
+        answered: false,
+        optionIndices: [],
+        isCorrect: null,
+      })),
+    };
+  }
+
+  const isMultiChoice = mode === "poll" && Boolean(question.multiSelect || allowMultiChoice);
+  const byParticipant = new Map();
+  for (const r of responses) {
+    if (!r || r.questionId !== question.id) continue;
+    const valid = Array.isArray(r.optionIndices)
+      ? [...new Set(r.optionIndices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < question.options.length))].sort((a, b) => a - b)
+      : [];
+    if (valid.length === 0) continue;
+    const trimmed = isMultiChoice ? valid : [valid[0]];
+    byParticipant.set(r.participantId, { ...r, optionIndices: trimmed });
+  }
+
+  const counts = question.options.map(() => 0);
+  for (const r of byParticipant.values()) {
+    for (const idx of r.optionIndices) counts[idx] += 1;
+  }
+
+  const respondentCount = byParticipant.size;
+  const totalSelections = counts.reduce((sum, c) => sum + c, 0);
+  const participantIds = new Set(participants.map((p) => p.id));
+  // Ensure any voter whose participant entry hasn't replicated yet still keeps denominator >= numerator
+  let extraVoters = 0;
+  for (const pid of byParticipant.keys()) {
+    if (!participantIds.has(pid)) extraVoters += 1;
+  }
+  const participantCount = participants.length + extraVoters;
+  const responseRate =
+    participantCount > 0 ? Math.round((respondentCount / participantCount) * 100) : 0;
+
+  const apportioned = isMultiChoice
+    ? counts.map((c) => (respondentCount > 0 ? Math.round((c / respondentCount) * 100) : 0))
+    : apportionPercentages(counts);
+
+  const maxVotes = counts.reduce((m, c) => (c > m ? c : m), 0);
+
+  const options = question.options.map((text, index) => {
+    const votes = counts[index];
+    const percent =
+      respondentCount > 0 ? Math.round((votes / respondentCount) * 1000) / 10 : 0;
+    const barWidthPercent = respondentCount > 0 ? (votes / respondentCount) * 100 : 0;
+    return {
+      index,
+      label: OPTION_LABELS[index] || String(index + 1),
+      text,
+      votes,
+      percent,
+      percentInt: apportioned[index],
+      barWidthPercent,
+      isCorrect: mode === "quiz" && revealed && question.correctIndex === index,
+      isLeading: maxVotes > 0 && votes === maxVotes,
+    };
+  });
+
+  const participantStatus = participants.map((p) => {
+    const r = byParticipant.get(p.id);
+    const answered = Boolean(r);
+    const isCorrect =
+      mode === "quiz" && revealed && answered && question.correctIndex !== null
+        ? r.optionIndices.length === 1 && r.optionIndices[0] === question.correctIndex
+        : null;
+    return {
+      ...p,
+      answered,
+      optionIndices: r ? r.optionIndices : [],
+      isCorrect,
+    };
+  });
+
+  return {
+    questionId: question.id,
+    respondentCount,
+    participantCount,
+    responseRate,
+    totalSelections,
+    isMultiChoice,
+    options,
+    participantStatus,
+  };
+}
+
+export function computeLeaderboard({
+  questions = [],
+  participants = [],
+  responses = [],
+  revealedIds = new Set(),
+  mode = "quiz",
+  timerSeconds = 0,
+}) {
+  const revealedSet =
+    revealedIds instanceof Set ? revealedIds : new Set(Array.isArray(revealedIds) ? revealedIds : []);
+  const questionById = new Map(questions.map((q) => [q.id, q]));
+
+  // Deduplicate responses per (questionId, participantId)
+  const responseMap = new Map();
+  for (const r of responses) {
+    if (!r || !r.questionId || !r.participantId) continue;
+    if (!questionById.has(r.questionId)) continue;
+    responseMap.set(`${r.questionId}::${r.participantId}`, r);
+  }
+
+  const scoredQuestions = questions.filter(
+    (q) => mode === "quiz" && revealedSet.has(q.id) && Number.isInteger(q.correctIndex)
+  );
+
+  const rows = participants.map((p) => {
+    let score = 0;
+    let correctCount = 0;
+    let answeredCount = 0;
+    let streak = 0;
+    let bestStreak = 0;
+    let totalElapsedMs = 0;
+    let timedAnswers = 0;
+
+    for (const q of questions) {
+      const r = responseMap.get(`${q.id}::${p.id}`);
+      if (r && Array.isArray(r.optionIndices) && r.optionIndices.length > 0) {
+        answeredCount += 1;
+      }
+      if (mode !== "quiz" || !revealedSet.has(q.id) || !Number.isInteger(q.correctIndex)) {
+        continue;
+      }
+      const isCorrect =
+        Boolean(r) &&
+        Array.isArray(r.optionIndices) &&
+        r.optionIndices.length === 1 &&
+        r.optionIndices[0] === q.correctIndex;
+
+      if (isCorrect) {
+        correctCount += 1;
+        streak += 1;
+        if (streak > bestStreak) bestStreak = streak;
+        const base = Number.isFinite(q.points) ? q.points : 100;
+        let bonus = 0;
+        const qTimer = Number(r.timerSeconds ?? timerSeconds) || 0;
+        if (qTimer > 0 && Number.isFinite(r.elapsedMs)) {
+          const clampedElapsed = Math.max(0, Math.min(qTimer * 1000, r.elapsedMs));
+          const ratio = 1 - clampedElapsed / (qTimer * 1000);
+          bonus = Math.round(SPEED_BONUS_MAX * ratio);
+          totalElapsedMs += clampedElapsed;
+          timedAnswers += 1;
+        } else if (Number.isFinite(r.elapsedMs)) {
+          totalElapsedMs += Math.max(0, r.elapsedMs);
+          timedAnswers += 1;
+        }
+        score += base + bonus;
+      } else {
+        streak = 0;
+      }
+    }
+
+    const avgResponseMs =
+      timedAnswers > 0 ? Math.round(totalElapsedMs / timedAnswers) : null;
+    const accuracyPercent =
+      scoredQuestions.length > 0
+        ? Math.round((correctCount / scoredQuestions.length) * 100)
+        : 0;
+
+    return {
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      isDemo: Boolean(p.isDemo),
+      avatarColor: p.avatarColor || pickAvatarColor(p.id),
+      joinedAt: Number(p.joinedAt) || 0,
+      score,
+      correctCount,
+      answeredCount,
+      scoredQuestionCount: scoredQuestions.length,
+      accuracyPercent,
+      streak,
+      bestStreak,
+      avgResponseMs,
+      rank: 1,
+    };
+  });
+
+  rows.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+    // Faster average response time wins ties; participants with a measured time beat null
+    if (a.avgResponseMs !== b.avgResponseMs) {
+      if (a.avgResponseMs === null) return 1;
+      if (b.avgResponseMs === null) return -1;
+      return a.avgResponseMs - b.avgResponseMs;
+    }
+    if (a.joinedAt !== b.joinedAt) return a.joinedAt - b.joinedAt;
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) return nameCmp;
+    return a.id.localeCompare(b.id);
+  });
+
+  for (let i = 0; i < rows.length; i++) {
+    if (i === 0) {
+      rows[i].rank = 1;
+    } else {
+      const prev = rows[i - 1];
+      const tied =
+        rows[i].score === prev.score &&
+        rows[i].correctCount === prev.correctCount &&
+        rows[i].avgResponseMs === prev.avgResponseMs;
+      rows[i].rank = tied ? prev.rank : i + 1;
+    }
+  }
+
+  return rows;
+}
+
+export function detectSessionIssues(snapshot) {
+  const issues = [];
+  if (!snapshot) return issues;
+  const { meta, questions } = snapshot;
+
+  if (!questions || questions.length === 0) {
+    issues.push({
+      id: "empty-deck",
+      severity: "error",
+      message: "This deck has no questions yet.",
+      actionLabel: "Load Science Trivia",
+      actionType: "load_pack",
+      payload: { packId: "science-trivia" },
+    });
+    return issues;
+  }
+
+  if (meta.mode === "quiz") {
+    const missing = questions
+      .map((q, i) => ({ q, i }))
+      .filter(({ q }) => !Number.isInteger(q.correctIndex) || q.correctIndex < 0 || q.correctIndex >= q.options.length);
+    if (missing.length > 0) {
+      const nums = missing.map(({ i }) => `Q${i + 1}`).join(", ");
+      issues.push({
+        id: "missing-correct",
+        severity: "warning",
+        message: `${nums} ${missing.length === 1 ? "has" : "have"} no correct answer set for Quiz Mode scoring.`,
+        actionLabel: "Mark Option A Correct",
+        actionType: "auto_mark_correct",
+        secondaryLabel: "Switch to Live Poll",
+        secondaryType: "switch_to_poll",
+      });
+    }
+  }
+
+  return issues;
+}
+
+export function getQuizSnapshot(doc) {
+  const metaMap = doc.getMap("quizMeta");
+  const questionsArr = doc.getArray("quizQuestions");
+  const participantsMap = doc.getMap("quizParticipants");
+  const responsesMap = doc.getMap("quizResponses");
+  const revealedMap = doc.getMap("quizRevealed");
+
+  const roundSeq = Number(metaMap.get("roundSeq")) || 1;
+  const mode = QUIZ_MODES.includes(metaMap.get("mode")) ? metaMap.get("mode") : "quiz";
+  const phase = QUIZ_PHASES.includes(metaMap.get("phase")) ? metaMap.get("phase") : "lobby";
+  const questions = questionsArr.toArray().map((q, i) => normalizeQuestion(q, i, mode));
+  const rawIndex = Number(metaMap.get("currentIndex")) || 0;
+  const currentIndex =
+    questions.length > 0 ? Math.max(0, Math.min(questions.length - 1, rawIndex)) : 0;
+
+  const meta = {
+    initialized: Boolean(metaMap.get("initialized")),
+    mode,
+    phase,
+    currentIndex,
+    packId: String(metaMap.get("packId") || "science-trivia"),
+    packTitle: String(metaMap.get("packTitle") || "Science & Research Trivia"),
+    roomCode: String(metaMap.get("roomCode") || "LIVE01"),
+    timerSeconds: Number(metaMap.get("timerSeconds")) || 0,
+    questionStartedAt: metaMap.get("questionStartedAt") ?? null,
+    questionLockedAt: metaMap.get("questionLockedAt") ?? null,
+    allowMultiChoice: Boolean(metaMap.get("allowMultiChoice")),
+    roundSeq,
+    hostId: String(metaMap.get("hostId") || ""),
+  };
+
+  const participants = [...participantsMap.values()]
+    .filter((p) => p && typeof p.id === "string")
+    .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0) || a.name.localeCompare(b.name));
+
+  const responses = [];
+  const prefix = `${roundSeq}::`;
+  for (const [key, val] of responsesMap.entries()) {
+    if (key.startsWith(prefix) && val && typeof val.questionId === "string") {
+      responses.push(val);
+    }
+  }
+
+  const revealedIds = new Set();
+  for (const [key, val] of revealedMap.entries()) {
+    if (val && key.startsWith(prefix)) {
+      revealedIds.add(key.slice(prefix.length));
+    }
+  }
+
+  const currentQuestion = questions[currentIndex] || null;
+  const currentRevealed = Boolean(
+    currentQuestion && (phase === "revealed" || revealedIds.has(currentQuestion.id))
+  );
+
+  const tally = computeTally({
+    question: currentQuestion,
+    participants,
+    responses,
+    mode,
+    revealed: currentRevealed,
+    allowMultiChoice: meta.allowMultiChoice,
+  });
+
+  const leaderboard = computeLeaderboard({
+    questions,
+    participants,
+    responses,
+    revealedIds,
+    mode,
+    timerSeconds: meta.timerSeconds,
+  });
+
+  const snapshot = {
+    meta,
+    questions,
+    participants,
+    responses,
+    revealedIds,
+    currentQuestion,
+    currentRevealed,
+    tally,
+    leaderboard,
+  };
+  snapshot.issues = detectSessionIssues(snapshot);
+  return snapshot;
+}
+
+export function exportQuizState(doc) {
+  const snap = getQuizSnapshot(doc);
+  return {
+    meta: snap.meta,
+    questions: snap.questions,
+    participants: snap.participants,
+    responses: snap.responses,
+    revealedIds: [...snap.revealedIds],
+  };
+}
+
+export function importQuizState(doc, saved) {
+  if (!saved || typeof saved !== "object" || !saved.meta) return false;
+  const metaMap = doc.getMap("quizMeta");
+  const questionsArr = doc.getArray("quizQuestions");
+  const participantsMap = doc.getMap("quizParticipants");
+  const responsesMap = doc.getMap("quizResponses");
+  const revealedMap = doc.getMap("quizRevealed");
+
+  doc.transact(() => {
+    const m = saved.meta;
+    const roundSeq = Number(m.roundSeq) || 1;
+    metaMap.set("initialized", true);
+    metaMap.set("mode", QUIZ_MODES.includes(m.mode) ? m.mode : "quiz");
+    metaMap.set("phase", QUIZ_PHASES.includes(m.phase) ? m.phase : "lobby");
+    metaMap.set("currentIndex", Number(m.currentIndex) || 0);
+    metaMap.set("packId", String(m.packId || "science-trivia"));
+    metaMap.set("packTitle", String(m.packTitle || "Quiz Room"));
+    metaMap.set("roomCode", String(m.roomCode || generateRoomCode()));
+    metaMap.set("timerSeconds", Number(m.timerSeconds) || 0);
+    metaMap.set("questionStartedAt", m.questionStartedAt ?? null);
+    metaMap.set("questionLockedAt", m.questionLockedAt ?? null);
+    metaMap.set("allowMultiChoice", Boolean(m.allowMultiChoice));
+    metaMap.set("roundSeq", roundSeq);
+    metaMap.set("hostId", String(m.hostId || ""));
+
+    if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
+    if (Array.isArray(saved.questions) && saved.questions.length > 0) {
+      questionsArr.insert(
+        0,
+        saved.questions.map((q, i) => normalizeQuestion(q, i, m.mode))
+      );
+    }
+
+    for (const k of [...participantsMap.keys()]) participantsMap.delete(k);
+    if (Array.isArray(saved.participants)) {
+      for (const p of saved.participants) {
+        if (p?.id) participantsMap.set(p.id, p);
+      }
+    }
+
+    for (const k of [...responsesMap.keys()]) responsesMap.delete(k);
+    if (Array.isArray(saved.responses)) {
+      for (const r of saved.responses) {
+        if (r?.questionId && r?.participantId) {
+          responsesMap.set(responseKey(roundSeq, r.questionId, r.participantId), r);
+        }
+      }
+    }
+
+    for (const k of [...revealedMap.keys()]) revealedMap.delete(k);
+    if (Array.isArray(saved.revealedIds)) {
+      for (const qid of saved.revealedIds) {
+        revealedMap.set(revealedKey(roundSeq, qid), true);
+      }
+    }
+  });
+  return true;
+}
+
+export function subscribeQuiz(doc, listener) {
+  const handler = () => listener(getQuizSnapshot(doc));
+  doc.on("update", handler);
+  return () => doc.off("update", handler);
+}
+
+export function createQuizRoom(doc = new Y.Doc()) {
+  const metaMap = doc.getMap("quizMeta");
+  const questionsArr = doc.getArray("quizQuestions");
+  const participantsMap = doc.getMap("quizParticipants");
+  const responsesMap = doc.getMap("quizResponses");
+  const revealedMap = doc.getMap("quizRevealed");
+
+  const getRoundSeq = () => Number(metaMap.get("roundSeq")) || 1;
+
+  function clearRoundData() {
+    for (const k of [...responsesMap.keys()]) responsesMap.delete(k);
+    for (const k of [...revealedMap.keys()]) revealedMap.delete(k);
+  }
+
+  function ensureInitialized({
+    packId = "science-trivia",
+    roomCode,
+    host = { id: "host-local", name: "You" },
+    seedDemo = false,
+    nowMs = Date.now(),
+  } = {}) {
+    if (metaMap.get("initialized")) {
+      if (host?.id && !participantsMap.has(host.id)) {
+        addParticipant({ id: host.id, name: host.name || "Host", role: "host", isDemo: false, nowMs });
+      }
+      return getQuizSnapshot(doc);
+    }
+    const pack = getQuizPack(packId);
+    doc.transact(() => {
+      metaMap.set("initialized", true);
+      metaMap.set("mode", pack.mode);
+      metaMap.set("phase", "lobby");
+      metaMap.set("currentIndex", 0);
+      metaMap.set("packId", pack.id);
+      metaMap.set("packTitle", pack.title);
+      metaMap.set("roomCode", generateRoomCode(roomCode));
+      metaMap.set("timerSeconds", pack.timerSeconds);
+      metaMap.set("questionStartedAt", null);
+      metaMap.set("questionLockedAt", null);
+      metaMap.set("allowMultiChoice", false);
+      metaMap.set("roundSeq", 1);
+      metaMap.set("hostId", host?.id || "host-local");
+
+      if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
+      questionsArr.insert(
+        0,
+        pack.questions.map((q, i) => normalizeQuestion(q, i, pack.mode))
+      );
+
+      if (host?.id) {
+        participantsMap.set(host.id, {
+          id: host.id,
+          name: String(host.name || "You").slice(0, 48),
+          role: "host",
+          isDemo: false,
+          joinedAt: nowMs,
+          avatarColor: AVATAR_COLORS[0],
+        });
+      }
+
+      if (seedDemo) {
+        DEMO_PARTICIPANTS.forEach((dp, idx) => {
+          participantsMap.set(dp.id, {
+            ...dp,
+            joinedAt: nowMs + idx + 1,
+          });
+        });
+      }
+    });
+    return getQuizSnapshot(doc);
+  }
+
+  function addParticipant({
+    id,
+    name,
+    role = "participant",
+    isDemo = false,
+    avatarColor,
+    nowMs = Date.now(),
+  }) {
+    if (!id) return { ok: false, reason: "missing_id" };
+    const cleanName = String(name || "Participant").trim().slice(0, 48) || "Participant";
+    const existing = participantsMap.get(id);
+    if (
+      existing &&
+      existing.name === cleanName &&
+      existing.role === role &&
+      Boolean(existing.isDemo) === Boolean(isDemo)
+    ) {
+      return { ok: true, changed: false };
+    }
+    doc.transact(() => {
+      participantsMap.set(id, {
+        id: String(id),
+        name: cleanName,
+        role: role === "host" ? "host" : "participant",
+        isDemo: Boolean(isDemo),
+        joinedAt: existing?.joinedAt ?? nowMs,
+        avatarColor: existing?.avatarColor || avatarColor || pickAvatarColor(id),
+      });
+    });
+    return { ok: true, changed: true };
+  }
+
+  function removeParticipant(participantId) {
+    if (!participantsMap.has(participantId)) return { ok: false, reason: "not_found" };
+    doc.transact(() => {
+      participantsMap.delete(participantId);
+    });
+    return { ok: true };
+  }
+
+  function seedDemoParticipants(nowMs = Date.now()) {
+    doc.transact(() => {
+      DEMO_PARTICIPANTS.forEach((dp, idx) => {
+        if (!participantsMap.has(dp.id)) {
+          participantsMap.set(dp.id, { ...dp, joinedAt: nowMs + idx + 1 });
+        }
+      });
+    });
+    return getQuizSnapshot(doc);
+  }
+
+  function addExtraDemoParticipant(nowMs = Date.now()) {
+    const names = [
+      "Sora Tanaka",
+      "Elena Rossi",
+      "Marcus Bell",
+      "Nadia Farah",
+      "Owen Wright",
+      "Tessa Kim",
+    ];
+    const existingNames = new Set([...participantsMap.values()].map((p) => p.name));
+    const nextName =
+      names.find((n) => !existingNames.has(n)) ||
+      `Guest ${participantsMap.size + 1}`;
+    const id = `demo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    addParticipant({ id, name: nextName, role: "participant", isDemo: true, nowMs });
+    return id;
+  }
+
+  function setMode(mode) {
+    if (!QUIZ_MODES.includes(mode)) return { ok: false, reason: "invalid_mode" };
+    if (metaMap.get("mode") === mode) return { ok: true, changed: false };
+    doc.transact(() => {
+      metaMap.set("mode", mode);
+      if (mode === "quiz" && (Number(metaMap.get("timerSeconds")) || 0) === 0) {
+        metaMap.set("timerSeconds", 20);
+      }
+    });
+    return { ok: true, changed: true };
+  }
+
+  function setTimerSeconds(seconds) {
+    const clean = Math.max(0, Math.min(300, Math.round(Number(seconds) || 0)));
+    doc.transact(() => {
+      metaMap.set("timerSeconds", clean);
+    });
+    return { ok: true, timerSeconds: clean };
+  }
+
+  function setAllowMultiChoice(allow) {
+    doc.transact(() => {
+      metaMap.set("allowMultiChoice", Boolean(allow));
+    });
+    return { ok: true };
+  }
+
+  function loadPack(packId) {
+    const pack = getQuizPack(packId);
+    doc.transact(() => {
+      clearRoundData();
+      metaMap.set("mode", pack.mode);
+      metaMap.set("phase", "lobby");
+      metaMap.set("currentIndex", 0);
+      metaMap.set("packId", pack.id);
+      metaMap.set("packTitle", pack.title);
+      metaMap.set("timerSeconds", pack.timerSeconds);
+      metaMap.set("questionStartedAt", null);
+      metaMap.set("questionLockedAt", null);
+      metaMap.set("roundSeq", getRoundSeq() + 1);
+      if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
+      questionsArr.insert(
+        0,
+        pack.questions.map((q, i) => normalizeQuestion(q, i, pack.mode))
+      );
+    });
+    return { ok: true, packId: pack.id };
+  }
+
+  function addQuestion(rawQuestion) {
+    const mode = metaMap.get("mode") || "quiz";
+    const normalized = normalizeQuestion(rawQuestion, questionsArr.length, mode);
+    doc.transact(() => {
+      questionsArr.push([normalized]);
+      metaMap.set("packId", "custom");
+    });
+    return { ok: true, question: normalized, index: questionsArr.length - 1 };
+  }
+
+  function updateQuestion(index, patch) {
+    if (!Number.isInteger(index) || index < 0 || index >= questionsArr.length) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    const mode = metaMap.get("mode") || "quiz";
+    const current = questionsArr.get(index);
+    const updated = normalizeQuestion({ ...current, ...patch, id: current.id }, index, mode);
+    doc.transact(() => {
+      questionsArr.delete(index, 1);
+      questionsArr.insert(index, [updated]);
+      metaMap.set("packId", "custom");
+    });
+    return { ok: true, question: updated };
+  }
+
+  function deleteQuestion(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= questionsArr.length) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    doc.transact(() => {
+      questionsArr.delete(index, 1);
+      const curr = Number(metaMap.get("currentIndex")) || 0;
+      if (questionsArr.length === 0) {
+        metaMap.set("currentIndex", 0);
+        metaMap.set("phase", "lobby");
+      } else if (curr >= questionsArr.length) {
+        metaMap.set("currentIndex", questionsArr.length - 1);
+      }
+      metaMap.set("packId", "custom");
+    });
+    return { ok: true };
+  }
+
+  function autoMarkMissingCorrectAnswers() {
+    const mode = metaMap.get("mode") || "quiz";
+    doc.transact(() => {
+      const items = questionsArr.toArray();
+      for (let i = 0; i < items.length; i++) {
+        const q = items[i];
+        if (!Number.isInteger(q.correctIndex) || q.correctIndex < 0 || q.correctIndex >= q.options.length) {
+          const fixed = normalizeQuestion({ ...q, correctIndex: 0 }, i, mode);
+          questionsArr.delete(i, 1);
+          questionsArr.insert(i, [fixed]);
+        }
+      }
+    });
+    return { ok: true };
+  }
+
+  function importQuestionsFromMarkdown(markdownText, { mode, replace = true } = {}) {
+    const targetMode = QUIZ_MODES.includes(mode) ? mode : metaMap.get("mode") || "quiz";
+    const parsed = parseQuestionsFromMarkdown(markdownText, targetMode);
+    if (parsed.questions.length === 0) {
+      return { ok: false, reason: "no_questions", warnings: parsed.warnings, count: 0 };
+    }
+    doc.transact(() => {
+      if (replace) {
+        clearRoundData();
+        metaMap.set("packId", "custom");
+        metaMap.set("packTitle", parsed.title);
+        metaMap.set("mode", targetMode);
+        metaMap.set("phase", "lobby");
+        metaMap.set("currentIndex", 0);
+        metaMap.set("questionStartedAt", null);
+        metaMap.set("questionLockedAt", null);
+        metaMap.set("roundSeq", getRoundSeq() + 1);
+        if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
+        questionsArr.insert(0, parsed.questions);
+      } else {
+        questionsArr.push(parsed.questions);
+        metaMap.set("packId", "custom");
+      }
+    });
+    return {
+      ok: true,
+      count: parsed.questions.length,
+      title: parsed.title,
+      warnings: parsed.warnings,
+    };
+  }
+
+  // --- State machine transitions ---
+
+  function openLobby() {
+    doc.transact(() => {
+      metaMap.set("phase", "lobby");
+      metaMap.set("questionStartedAt", null);
+      metaMap.set("questionLockedAt", null);
+    });
+    return { ok: true, phase: "lobby" };
+  }
+
+  function startQuestion(index, nowMs = Date.now()) {
+    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const target =
+      Number.isInteger(index)
+        ? Math.max(0, Math.min(questionsArr.length - 1, index))
+        : Math.max(0, Math.min(questionsArr.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    doc.transact(() => {
+      metaMap.set("currentIndex", target);
+      metaMap.set("phase", "active");
+      metaMap.set("questionStartedAt", nowMs);
+      metaMap.set("questionLockedAt", null);
+    });
+    return { ok: true, phase: "active", currentIndex: target };
+  }
+
+  function nextQuestion(nowMs = Date.now()) {
+    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const curr = Number(metaMap.get("currentIndex")) || 0;
+    const phase = metaMap.get("phase") || "lobby";
+    if (phase === "lobby") {
+      return startQuestion(0, nowMs);
+    }
+    if (curr + 1 < questionsArr.length) {
+      return startQuestion(curr + 1, nowMs);
+    }
+    return showLeaderboard();
+  }
+
+  function prevQuestion(nowMs = Date.now()) {
+    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const curr = Number(metaMap.get("currentIndex")) || 0;
+    const target = Math.max(0, curr - 1);
+    return startQuestion(target, nowMs);
+  }
+
+  function lockVoting(nowMs = Date.now()) {
+    const phase = metaMap.get("phase");
+    if (phase !== "active") {
+      return { ok: false, reason: "not_active", phase };
+    }
+    doc.transact(() => {
+      metaMap.set("phase", "locked");
+      metaMap.set("questionLockedAt", nowMs);
+    });
+    return { ok: true, phase: "locked" };
+  }
+
+  function reopenVoting(nowMs = Date.now()) {
+    const phase = metaMap.get("phase");
+    if (phase !== "locked" && phase !== "revealed") {
+      return { ok: false, reason: "cannot_reopen", phase };
+    }
+    doc.transact(() => {
+      metaMap.set("phase", "active");
+      metaMap.set("questionStartedAt", nowMs);
+      metaMap.set("questionLockedAt", null);
+    });
+    return { ok: true, phase: "active" };
+  }
+
+  function revealAnswer(nowMs = Date.now()) {
+    const phase = metaMap.get("phase");
+    if (phase !== "active" && phase !== "locked") {
+      return { ok: false, reason: "invalid_phase", phase };
+    }
+    const curr = Number(metaMap.get("currentIndex")) || 0;
+    const q = questionsArr.get(curr);
+    if (!q) return { ok: false, reason: "empty_deck" };
+    doc.transact(() => {
+      if (!metaMap.get("questionLockedAt")) {
+        metaMap.set("questionLockedAt", nowMs);
+      }
+      metaMap.set("phase", "revealed");
+      revealedMap.set(revealedKey(getRoundSeq(), q.id), true);
+    });
+    return { ok: true, phase: "revealed", questionId: q.id };
+  }
+
+  function showLeaderboard() {
+    doc.transact(() => {
+      metaMap.set("phase", "leaderboard");
+    });
+    return { ok: true, phase: "leaderboard" };
+  }
+
+  function resetSession() {
+    doc.transact(() => {
+      clearRoundData();
+      metaMap.set("phase", "lobby");
+      metaMap.set("currentIndex", 0);
+      metaMap.set("questionStartedAt", null);
+      metaMap.set("questionLockedAt", null);
+      metaMap.set("roundSeq", getRoundSeq() + 1);
+    });
+    return { ok: true, phase: "lobby", roundSeq: getRoundSeq() };
+  }
+
+  // --- Participant Voting ---
+
+  function submitVote({
+    participantId,
+    participantName,
+    questionId,
+    optionIndices,
+    nowMs = Date.now(),
+  }) {
+    const phase = metaMap.get("phase");
+    if (phase !== "active") {
+      return { ok: false, reason: "voting_closed", phase };
+    }
+    if (!participantId || typeof participantId !== "string") {
+      return { ok: false, reason: "missing_participant" };
+    }
+    const currIndex = Number(metaMap.get("currentIndex")) || 0;
+    const question = questionsArr.get(currIndex);
+    if (!question) {
+      return { ok: false, reason: "empty_deck" };
+    }
+    if (questionId && questionId !== question.id) {
+      return { ok: false, reason: "question_mismatch" };
+    }
+
+    const mode = metaMap.get("mode") || "quiz";
+    const allowMulti =
+      mode === "poll" && Boolean(question.multiSelect || metaMap.get("allowMultiChoice"));
+
+    const rawList = Array.isArray(optionIndices)
+      ? optionIndices
+      : Number.isInteger(optionIndices)
+      ? [optionIndices]
+      : [];
+
+    if (rawList.length === 0) {
+      return { ok: false, reason: "invalid_option" };
+    }
+    for (const idx of rawList) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= question.options.length) {
+        return { ok: false, reason: "invalid_option" };
+      }
+    }
+    const cleanIndices = [...new Set(rawList)].sort((a, b) => a - b);
+    if (!allowMulti && cleanIndices.length > 1) {
+      return { ok: false, reason: "multi_not_allowed" };
+    }
+
+    const roundSeq = getRoundSeq();
+    const key = responseKey(roundSeq, question.id, participantId);
+    const existing = responsesMap.get(key);
+
+    // Duplicate identical submission is a pure no-op
+    if (
+      existing &&
+      Array.isArray(existing.optionIndices) &&
+      existing.optionIndices.length === cleanIndices.length &&
+      existing.optionIndices.every((v, i) => v === cleanIndices[i])
+    ) {
+      return { ok: true, changed: false, updated: false, optionIndices: cleanIndices };
+    }
+
+    const startedAt = Number(metaMap.get("questionStartedAt")) || nowMs;
+    const timerSeconds = Number(metaMap.get("timerSeconds")) || 0;
+    const elapsedMs = Math.max(0, nowMs - startedAt);
+
+    doc.transact(() => {
+      if (!participantsMap.has(participantId)) {
+        participantsMap.set(participantId, {
+          id: participantId,
+          name: String(participantName || "Participant").slice(0, 48),
+          role: "participant",
+          isDemo: false,
+          joinedAt: nowMs,
+          avatarColor: pickAvatarColor(participantId),
+        });
+      }
+      responsesMap.set(key, {
+        roundSeq,
+        questionId: question.id,
+        participantId,
+        optionIndices: cleanIndices,
+        submittedAt: existing?.submittedAt ?? nowMs,
+        updatedAt: nowMs,
+        elapsedMs,
+        timerSeconds,
+        revision: (existing?.revision || 0) + 1,
+      });
+    });
+
+    return {
+      ok: true,
+      changed: true,
+      updated: Boolean(existing),
+      optionIndices: cleanIndices,
+    };
+  }
+
+  // --- Offline Single-Device Demo Vote Simulator ---
+
+  function simulateDemoVotes({ nowMs = Date.now(), rng = Math.random } = {}) {
+    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck", simulated: 0 };
+
+    // Ensure demo participants exist
+    const hasDemo = [...participantsMap.values()].some((p) => p.isDemo);
+    if (!hasDemo) {
+      seedDemoParticipants(nowMs);
+    }
+
+    // If currently in lobby, start current question automatically so 1-click simulation always works!
+    if (metaMap.get("phase") === "lobby") {
+      startQuestion(Number(metaMap.get("currentIndex")) || 0, nowMs);
+    }
+    if (metaMap.get("phase") !== "active") {
+      return { ok: false, reason: "voting_closed", simulated: 0 };
+    }
+
+    const snap = getQuizSnapshot(doc);
+    const q = snap.currentQuestion;
+    if (!q) return { ok: false, reason: "empty_deck", simulated: 0 };
+
+    const demoPeers = snap.participants.filter((p) => p.isDemo);
+    const mode = snap.meta.mode;
+    const allowMulti = mode === "poll" && Boolean(q.multiSelect || snap.meta.allowMultiChoice);
+    const roundSeq = snap.meta.roundSeq;
+    const timerMs = (snap.meta.timerSeconds || 20) * 1000;
+    const startedAt = Number(snap.meta.questionStartedAt) || nowMs;
+
+    let simulated = 0;
+    const unvoted = demoPeers.filter(
+      (p) => !responsesMap.has(responseKey(roundSeq, q.id, p.id))
+    );
+    const targets = unvoted.length > 0 ? unvoted : demoPeers;
+
+    doc.transact(() => {
+      targets.forEach((peer, idx) => {
+        let chosen;
+        if (allowMulti) {
+          // Pick 1 to 2 distinct options
+          const first = Math.floor(rng() * q.options.length);
+          chosen = [first];
+          if (q.options.length > 2 && rng() > 0.35) {
+            const second = (first + 1 + Math.floor(rng() * (q.options.length - 1))) % q.options.length;
+            chosen = [first, second].sort((a, b) => a - b);
+          }
+        } else if (mode === "quiz" && Number.isInteger(q.correctIndex)) {
+          // ~62% realistic accuracy in quiz mode
+          if (rng() < 0.62) {
+            chosen = [q.correctIndex];
+          } else {
+            const wrong = q.options
+              .map((_, i) => i)
+              .filter((i) => i !== q.correctIndex);
+            chosen = [wrong[Math.floor(rng() * wrong.length)]];
+          }
+        } else {
+          // Weighted poll distribution so one option naturally leads
+          const r = rng();
+          const pick =
+            r < 0.42
+              ? 0
+              : r < 0.72
+              ? Math.min(1, q.options.length - 1)
+              : Math.floor(rng() * q.options.length);
+          chosen = [pick];
+        }
+
+        const key = responseKey(roundSeq, q.id, peer.id);
+        const existing = responsesMap.get(key);
+        const fakeElapsed = Math.round(
+          Math.min(timerMs * 0.85, 1800 + (idx * 950) + rng() * 4500)
+        );
+        responsesMap.set(key, {
+          roundSeq,
+          questionId: q.id,
+          participantId: peer.id,
+          optionIndices: chosen,
+          submittedAt: existing?.submittedAt ?? startedAt + fakeElapsed,
+          updatedAt: nowMs,
+          elapsedMs: fakeElapsed,
+          timerSeconds: snap.meta.timerSeconds,
+          revision: (existing?.revision || 0) + 1,
+        });
+        simulated += 1;
+      });
+    });
+
+    return { ok: true, simulated };
+  }
+
+  return {
+    doc,
+    getSnapshot: () => getQuizSnapshot(doc),
+    subscribe: (fn) => subscribeQuiz(doc, fn),
+    ensureInitialized,
+    addParticipant,
+    removeParticipant,
+    seedDemoParticipants,
+    addExtraDemoParticipant,
+    setMode,
+    setTimerSeconds,
+    setAllowMultiChoice,
+    loadPack,
+    addQuestion,
+    updateQuestion,
+    deleteQuestion,
+    autoMarkMissingCorrectAnswers,
+    importQuestionsFromMarkdown,
+    openLobby,
+    startQuestion,
+    nextQuestion,
+    prevQuestion,
+    lockVoting,
+    reopenVoting,
+    revealAnswer,
+    showLeaderboard,
+    resetSession,
+    submitVote,
+    simulateDemoVotes,
+    exportState: () => exportQuizState(doc),
+    importState: (saved) => importQuizState(doc, saved),
+  };
+}

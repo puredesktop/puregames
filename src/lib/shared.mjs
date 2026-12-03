@@ -6,6 +6,7 @@ import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import { createRoom, command, advance, pauseForDisconnect } from "./room.mjs";
+import { exportQuizState, importQuizState } from "./quiz-room.mjs";
 
 // Uses PureServer's existing authenticated, workspace-scoped collaboration protocol.
 // No game service or credentials live in the app. Peers are trusted collaborators,
@@ -69,6 +70,7 @@ export function connectRoom({
       peers: peers(),
       connected: ready,
       error: saveError,
+      doc,
     });
   const send = (data) => {
     if (ws?.readyState === 1) ws.send(data);
@@ -107,6 +109,9 @@ export function connectRoom({
           format: "puregames-room",
           version: 1,
           state: snapshot(),
+          ...(snapshot()?.game === "quiz"
+            ? { quizState: exportQuizState(doc) }
+            : {}),
         })
       );
       saveError = "";
@@ -144,6 +149,9 @@ export function connectRoom({
                   ? { ...saved.state, paused: true }
                   : createRoom(name, me, saved?.game)
               );
+              if (saved?.quizState) {
+                importQuizState(doc, saved.quizState);
+              }
               doc
                 .getXmlFragment("prosemirror")
                 .insert(0, [new Y.XmlElement("puregames")]);
