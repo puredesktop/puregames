@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import * as Y from "yjs";
 import {
   apportionPercentages,
+  autoLockExpiredQuiz,
+  canonicalParticipantId,
   computeLeaderboard,
   computeRemainingSeconds,
   computeTally,
@@ -482,4 +484,145 @@ test("Markdown Quiz from Notes parser, actionable issues, checkpoint persistence
 
   doc.destroy();
   restoredDoc.destroy();
+});
+
+test("delayed replica votes cannot alter locked or revealed tallies or scores", () => {
+  const docHost = new Y.Doc();
+  const docPeer = new Y.Doc();
+  const host = createQuizRoom(docHost);
+  const peer = createQuizRoom(docPeer);
+
+  host.ensureInitialized({ packId: "science-trivia", host: { id: "host", name: "Host" }, nowMs: 100 });
+  host.addParticipant({ id: "peer", name: "Grace", nowMs: 101 });
+  host.startQuestion(0, 1000);
+  syncDocs(docHost, docPeer);
+
+  const q = host.getSnapshot().currentQuestion;
+  // Host locks and reveals while peer is partitioned
+  host.lockVoting(2000);
+  host.revealAnswer(2100);
+
+  // Stale peer still thinks phase is active and submits a late correct vote
+  const late = peer.submitVote({
+    participantId: "peer",
+    questionId: q.id,
+    optionIndices: [q.correctIndex],
+    nowMs: 2200,
+  });
+  assert.equal(late.ok, true);
+
+  // After merging, sealed lock/reveal prevents the late vote from changing tally or score
+  syncDocs(docHost, docPeer);
+  assert.equal(host.getSnapshot().tally.respondentCount, 0);
+  assert.equal(peer.getSnapshot().tally.respondentCount, 0);
+  assert.equal(host.getSnapshot().leaderboard.find((r) => r.id === "peer").score, 0);
+
+  docHost.destroy();
+  docPeer.destroy();
+});
+
+test("concurrent initialization deduplicates questions and prevents double scoring", () => {
+  const docA = new Y.Doc();
+  const docB = new Y.Doc();
+  const roomA = createQuizRoom(docA);
+  const roomB = createQuizRoom(docB);
+
+  roomA.ensureInitialized({ packId: "science-trivia", host: { id: "a", name: "Ada" }, nowMs: 100 });
+  roomB.ensureInitialized({ packId: "science-trivia", host: { id: "b", name: "Bo" }, nowMs: 100 });
+  syncDocs(docA, docB);
+
+  // Must deduplicate cleanly to 6 unique questions, never 12
+  assert.equal(roomA.getSnapshot().questions.length, 6);
+  assert.equal(roomB.getSnapshot().questions.length, 6);
+
+  roomA.startQuestion(0, 1000);
+  const q1 = roomA.getSnapshot().currentQuestion;
+  roomA.submitVote({ participantId: "a", questionId: q1.id, optionIndices: [q1.correctIndex], nowMs: 1000 });
+  roomA.revealAnswer(2000);
+  syncDocs(docA, docB);
+
+  // Scored exactly once (100 base + 50 max speed = 150, never 300)
+  assert.equal(roomA.getSnapshot().leaderboard.find((r) => r.id === "a").score, 150);
+  assert.equal(roomB.getSnapshot().leaderboard.find((r) => r.id === "a").score, 150);
+
+  docA.destroy();
+  docB.destroy();
+});
+
+test("canonical account identity prevents duplicate votes on rejoin and host failover avoids role loops", () => {
+  const docA = new Y.Doc();
+  const docB = new Y.Doc();
+  const roomA = createQuizRoom(docA);
+  const roomB = createQuizRoom(docB);
+
+  const aliceId1 = canonicalParticipantId({ id: "client-101", userId: "acct-alice" }, "client-101");
+  const aliceId2 = canonicalParticipantId({ id: "client-999", userId: "acct-alice" }, "client-999");
+  assert.equal(aliceId1, aliceId2);
+
+  roomA.ensureInitialized({ packId: "science-trivia", host: { id: "user:acct-host", name: "Host" }, nowMs: 100 });
+  roomA.addParticipant({ id: aliceId1, name: "Alice", nowMs: 110 });
+  roomA.startQuestion(0, 1000);
+  const q1 = roomA.getSnapshot().currentQuestion;
+  roomA.submitVote({ participantId: aliceId1, questionId: q1.id, optionIndices: [0], nowMs: 1500 });
+  syncDocs(docA, docB);
+
+  // Alice reloads (new Yjs clientID, same account userId) and updates her vote -> still 1 respondent & 1 row
+  roomB.addParticipant({ id: aliceId2, name: "Alice", nowMs: 2000 });
+  roomB.submitVote({ participantId: aliceId2, questionId: q1.id, optionIndices: [q1.correctIndex], nowMs: 2500 });
+  syncDocs(docA, docB);
+  assert.equal(roomA.getSnapshot().participants.filter((p) => p.name === "Alice").length, 1);
+  assert.equal(roomA.getSnapshot().tally.respondentCount, 1);
+  assert.equal(roomA.getSnapshot().tally.options[0].votes, 0);
+  assert.equal(roomA.getSnapshot().tally.options[q1.correctIndex].votes, 1);
+
+  // Host failover updates meta.hostId cleanly with zero role ping-pong
+  roomB.setHostId(aliceId2);
+  syncDocs(docA, docB);
+  assert.equal(roomA.getSnapshot().participants.find((p) => p.id === aliceId2).role, "host");
+  assert.equal(roomA.getSnapshot().participants.find((p) => p.id === "user:acct-host").role, "participant");
+
+  let rewrites = 0;
+  for (let i = 0; i < 4; i++) {
+    rewrites += Number(roomA.addParticipant({ id: aliceId2, name: "Alice", role: "participant" }).changed);
+    syncDocs(docA, docB);
+    rewrites += Number(roomB.addParticipant({ id: aliceId2, name: "Alice", role: "host" }).changed);
+    syncDocs(docA, docB);
+  }
+  assert.equal(rewrites, 0);
+
+  docA.destroy();
+  docB.destroy();
+});
+
+test("autoLockExpiredQuiz locks expired timers independently, deleting earlier questions preserves live question, and revealed scores stay immutable on edit", () => {
+  const doc = new Y.Doc();
+  const room = createQuizRoom(doc);
+  room.ensureInitialized({ packId: "science-trivia", host: { id: "h", name: "Host" }, nowMs: 100 });
+
+  // Start Q1 (20s timer), vote, and reveal
+  room.startQuestion(0, 1000);
+  const q1 = room.getSnapshot().currentQuestion;
+  room.submitVote({ participantId: "h", questionId: q1.id, optionIndices: [q1.correctIndex], nowMs: 1000 });
+  room.revealAnswer(2000);
+  assert.equal(room.getSnapshot().leaderboard.find((r) => r.id === "h").score, 150);
+
+  // Edit Q1's correct answer and points AFTER reveal -> recorded score must stay immutable!
+  room.updateQuestion(0, { correctIndex: (q1.correctIndex + 1) % 4, points: 500 });
+  assert.equal(room.getSnapshot().leaderboard.find((r) => r.id === "h").score, 150);
+
+  // Start Q3 (index 2) and delete Q1 (index 0) -> live question sci-3 and its timer remain intact
+  room.startQuestion(2, 10000);
+  const liveBefore = room.getSnapshot().currentQuestion.id;
+  room.deleteQuestion(0);
+  assert.equal(room.getSnapshot().currentQuestion.id, liveBefore);
+  assert.equal(room.getSnapshot().meta.currentIndex, 1);
+  assert.equal(room.getSnapshot().meta.questionStartedAt, 10000);
+
+  // autoLockExpiredQuiz does not lock before expiry, then locks cleanly at expiry
+  assert.equal(autoLockExpiredQuiz(doc, 29000), false);
+  assert.equal(room.getSnapshot().meta.phase, "active");
+  assert.equal(autoLockExpiredQuiz(doc, 30000), true);
+  assert.equal(room.getSnapshot().meta.phase, "locked");
+
+  doc.destroy();
 });

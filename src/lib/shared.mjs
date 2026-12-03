@@ -6,7 +6,13 @@ import * as awarenessProtocol from "y-protocols/awareness";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import { createRoom, command, advance, pauseForDisconnect } from "./room.mjs";
-import { exportQuizState, importQuizState } from "./quiz-room.mjs";
+import {
+  autoLockExpiredQuiz,
+  canonicalParticipantId,
+  createQuizRoom,
+  exportQuizState,
+  importQuizState,
+} from "./quiz-room.mjs";
 
 // Uses PureServer's existing authenticated, workspace-scoped collaboration protocol.
 // No game service or credentials live in the app. Peers are trusted collaborators,
@@ -143,14 +149,24 @@ export function connectRoom({
           // Seed the protocol marker, not editor text. The game itself lives in its own Y.Map.
           if (m.type === "seed" && !map.has("state")) {
             doc.transact(() => {
-              map.set(
-                "state",
-                saved?.state
-                  ? { ...saved.state, paused: true }
-                  : createRoom(name, me, saved?.game)
-              );
+              const initialRoom = saved?.state
+                ? { ...saved.state, paused: true }
+                : createRoom(name, me, saved?.game);
+              map.set("state", initialRoom);
               if (saved?.quizState) {
                 importQuizState(doc, saved.quizState);
+              } else if (initialRoom.game === "quiz") {
+                createQuizRoom(doc).ensureInitialized({
+                  packId:
+                    initialRoom.arena === "islands"
+                      ? "team-retro"
+                      : "science-trivia",
+                  host: {
+                    id: canonicalParticipantId(me, id),
+                    name: me.name || "Host",
+                  },
+                  seedDemo: false,
+                });
               }
               doc
                 .getXmlFragment("prosemirror")
@@ -238,6 +254,9 @@ export function connectRoom({
       actions.delete(who);
     }
     const now = Date.now();
+    if (s.game === "quiz") {
+      autoLockExpiredQuiz(doc, now);
+    }
     {
       const directions = {};
       for (const [who, request] of inputs.entries())

@@ -16,6 +16,7 @@ import "./noir.css";
 import { NoirArena } from "./NoirArena.jsx";
 import { newNoir } from "./lib/noir.mjs";
 import React, { useState, useEffect, useRef } from "react";
+import * as Y from "yjs";
 import { createRoot } from "react-dom/client";
 import { AppFrame } from "@purescience/platform-bridge/components/AppFrame";
 import { bridge } from "@purescience/platform-bridge/client";
@@ -101,7 +102,9 @@ function App({ copy }) {
     directions = useRef({}),
     localRef = useRef(local),
     surface = useRef(null),
-    requestedResource = useRef("");
+    requestedResource = useRef(""),
+    localQuizDoc = useRef(null);
+  if (!localQuizDoc.current) localQuizDoc.current = new Y.Doc();
   localRef.current = local;
   const s = remote?.state || local,
     id = remote ? remote.id : "local",
@@ -249,7 +252,14 @@ function App({ copy }) {
     );
     return () => clearInterval(timer);
   }, [remote, screen, local.game]);
-  useEffect(() => () => connection.current?.close(), []);
+  useEffect(
+    () => () => {
+      connection.current?.close();
+      localQuizDoc.current?.destroy();
+      localQuizDoc.current = null;
+    },
+    []
+  );
   useEffect(() => {
     if (s.phase === "playing" && !s.paused) focusArena();
   }, [s.phase, s.paused]);
@@ -642,6 +652,7 @@ function App({ copy }) {
       ) : quiz ? (
         <QuizArena
           remoteDoc={remote?.doc || null}
+          localDoc={localQuizDoc.current}
           remote={Boolean(remote)}
           code={code}
           id={id}
@@ -1215,7 +1226,13 @@ function App({ copy }) {
             {invite === "team" ? (
               <TeamPicker
                 bridge={bridge}
-                limit={remote ? 4 - s.seats.length : 3}
+                limit={
+                  quiz
+                    ? Math.max(1, 50 - s.seats.length)
+                    : remote
+                    ? 4 - s.seats.length
+                    : 3
+                }
                 busy={busy || sending}
                 onInvite={invitePeople}
               />

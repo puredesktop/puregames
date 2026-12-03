@@ -6,6 +6,7 @@ import {
 } from "./lib/quiz-packs.mjs";
 import {
   OPTION_LABELS,
+  canonicalParticipantId,
   computeRemainingSeconds,
   computeTally,
   createQuizRoom,
@@ -674,6 +675,7 @@ function NotesImportModal({ mode, onImport, onClose }) {
 
 export function QuizArena({
   remoteDoc = null,
+  localDoc = null,
   remote = false,
   code = "",
   id = "local",
@@ -684,32 +686,40 @@ export function QuizArena({
   initialDemo = "",
   onInvite = null,
 }) {
-  const localDocRef = useRef(null);
-  if (!remoteDoc && !localDocRef.current) {
-    localDocRef.current = new Y.Doc();
+  const ownedDocRef = useRef(null);
+  if (!remoteDoc && !localDoc && !ownedDocRef.current) {
+    ownedDocRef.current = new Y.Doc();
   }
-  const activeDoc = remoteDoc || localDocRef.current;
+  const activeDoc = remoteDoc || localDoc || ownedDocRef.current;
 
-  // Destroy owned local Y.Doc only when QuizArena unmounts
+  // Destroy fallback Y.Doc only if QuizArena created it itself
   useEffect(() => {
     return () => {
-      if (localDocRef.current) {
-        localDocRef.current.destroy();
-        localDocRef.current = null;
+      if (ownedDocRef.current) {
+        ownedDocRef.current.destroy();
+        ownedDocRef.current = null;
       }
     };
   }, []);
 
   const room = useMemo(() => createQuizRoom(activeDoc), [activeDoc]);
+  const selfPeer = remote ? peers?.get(id) : null;
+  const canonicalSelfId = remote
+    ? canonicalParticipantId(selfPeer, id)
+    : id || "local";
+  const selfName = remote ? selfPeer?.name || "Player" : "You";
 
   const initialPackId =
     initialArena === "islands" ? "team-retro" : "science-trivia";
 
   const [snapshot, setSnapshot] = useState(() => {
+    if (remote && !hostControls) {
+      return room.getSnapshot();
+    }
     const snap = room.ensureInitialized({
       packId: initialPackId,
       roomCode: code || undefined,
-      host: { id: id || "local", name: remote ? peers?.get(id)?.name || "Host" : "You" },
+      host: { id: canonicalSelfId, name: selfName },
       seedDemo: !remote,
     });
     if (!remote && initialDemo === "results" && snap.meta.phase === "lobby") {
@@ -721,44 +731,62 @@ export function QuizArena({
   });
 
   const [viewMode, setViewMode] = useState(hostControls ? "host" : "participant");
-  const [activePersonaId, setActivePersonaId] = useState(id || "local");
+  const [activePersonaId, setActivePersonaId] = useState(canonicalSelfId);
   const [copied, setCopied] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editorOpen, setEditorOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [voteFeedback, setVoteFeedback] = useState("");
   const copyTimerRef = useRef(null);
+  const mountedRef = useRef(true);
   const autoLockedRef = useRef("");
 
-  // Subscribe cleanly to Yjs doc updates
   useEffect(() => {
-    setSnapshot(
-      room.ensureInitialized({
-        packId: initialPackId,
-        roomCode: code || undefined,
-        host: {
-          id: id || "local",
-          name: remote ? peers?.get(id)?.name || "Host" : "You",
-        },
-        seedDemo: !remote,
-      })
-    );
-    return room.subscribe((next) => setSnapshot(next));
-  }, [room, initialPackId, code, id, remote]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  // Sync live PureServer peers into Yjs quizParticipants
+  // Subscribe cleanly to Yjs doc updates; only host initializes remote doc
   useEffect(() => {
-    if (!remote || !peers) return;
-    for (const [peerId, peer] of peers.entries()) {
-      if (!peer) continue;
-      room.addParticipant({
-        id: peerId,
-        name: peer.name || "Player",
-        role: peerId === snapshot.meta.hostId || (peerId === id && hostControls) ? "host" : "participant",
-        isDemo: false,
-      });
+    if (!remote || hostControls) {
+      setSnapshot(
+        room.ensureInitialized({
+          packId: initialPackId,
+          roomCode: code || undefined,
+          host: { id: canonicalSelfId, name: selfName },
+          seedDemo: !remote,
+        })
+      );
+    } else {
+      setSnapshot(room.getSnapshot());
     }
-  }, [remote, peers, room, id, hostControls, snapshot.meta.hostId]);
+    return room.subscribe((next) => setSnapshot(next));
+  }, [room, initialPackId, code, canonicalSelfId, selfName, remote, hostControls]);
+
+  // Register only our own canonical identity in remote rooms, and update hostId once on host failover
+  useEffect(() => {
+    if (!remote || !connected) return;
+    room.addParticipant({
+      id: canonicalSelfId,
+      name: selfName,
+      role: hostControls ? "host" : "participant",
+      isDemo: false,
+    });
+    if (hostControls && snapshot.meta.initialized && snapshot.meta.hostId !== canonicalSelfId) {
+      room.setHostId(canonicalSelfId);
+    }
+  }, [
+    remote,
+    connected,
+    room,
+    canonicalSelfId,
+    selfName,
+    hostControls,
+    snapshot.meta.initialized,
+    snapshot.meta.hostId,
+  ]);
 
   // Keep viewMode aligned if remote hostControls changes
   useEffect(() => {
@@ -770,11 +798,11 @@ export function QuizArena({
   // Keep activePersonaId valid if participants change
   useEffect(() => {
     if (remote) {
-      setActivePersonaId(id);
+      setActivePersonaId(canonicalSelfId);
     } else if (!snapshot.participants.some((p) => p.id === activePersonaId)) {
-      setActivePersonaId(snapshot.participants[0]?.id || id || "local");
+      setActivePersonaId(snapshot.participants[0]?.id || canonicalSelfId);
     }
-  }, [remote, id, snapshot.participants, activePersonaId]);
+  }, [remote, canonicalSelfId, snapshot.participants, activePersonaId]);
 
   // Timer tick interval (only active when phase === "active" and timed)
   useEffect(() => {
@@ -810,7 +838,7 @@ export function QuizArena({
     };
   }, []);
 
-  const effectiveParticipantId = remote ? id : activePersonaId;
+  const effectiveParticipantId = remote ? canonicalSelfId : activePersonaId;
   const currentQuestion = snapshot.currentQuestion;
   const { meta, questions, participants, tally, leaderboard, issues } = snapshot;
   const isHostView = hostControls && viewMode === "host";
@@ -897,9 +925,12 @@ export function QuizArena({
     } catch {
       // Fallback noop if clipboard restricted
     }
+    if (!mountedRef.current) return;
     setCopied(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setCopied(false);
+    }, 1800);
   };
 
   const handleFixIssue = (type, payload) => {

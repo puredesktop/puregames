@@ -60,6 +60,37 @@ export function revealedKey(roundSeq, questionId) {
   return `${roundSeq}::${questionId}`;
 }
 
+export function canonicalParticipantId(peer, fallbackId) {
+  if (peer?.userId && typeof peer.userId === "string" && peer.userId.trim()) {
+    return `user:${peer.userId.trim()}`;
+  }
+  return String(fallbackId || peer?.id || "local");
+}
+
+function deduplicateQuestions(rawList, mode = "quiz") {
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const q = normalizeQuestion(rawList[i], out.length, mode);
+    if (seen.has(q.id)) continue;
+    seen.add(q.id);
+    out.push(q);
+  }
+  return out;
+}
+
+export function autoLockExpiredQuiz(doc, nowMs = Date.now()) {
+  const metaMap = doc.getMap("quizMeta");
+  if (!metaMap.get("initialized")) return false;
+  if (metaMap.get("phase") !== "active") return false;
+  const duration = Number(metaMap.get("timerSeconds")) || 0;
+  if (duration <= 0) return false;
+  const startedAt = Number(metaMap.get("questionStartedAt"));
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
+  if (nowMs - startedAt < duration * 1000) return false;
+  return createQuizRoom(doc).lockVoting(nowMs).ok;
+}
+
 export function pickAvatarColor(id) {
   let hash = 0;
   const str = String(id || "p");
@@ -347,23 +378,62 @@ export function computeLeaderboard({
   participants = [],
   responses = [],
   revealedIds = new Set(),
+  revealedMeta = null,
   mode = "quiz",
   timerSeconds = 0,
 }) {
   const revealedSet =
     revealedIds instanceof Set ? revealedIds : new Set(Array.isArray(revealedIds) ? revealedIds : []);
-  const questionById = new Map(questions.map((q) => [q.id, q]));
+  const uniqueQuestions = [];
+  const seenQ = new Set();
+  for (const q of questions) {
+    if (!q || !q.id || seenQ.has(q.id)) continue;
+    seenQ.add(q.id);
+    uniqueQuestions.push(q);
+  }
+  const questionById = new Map(uniqueQuestions.map((q) => [q.id, q]));
 
-  // Deduplicate responses per (questionId, participantId)
-  const responseMap = new Map();
+  // Deduplicate live responses per (questionId, participantId)
+  const liveResponseMap = new Map();
   for (const r of responses) {
     if (!r || !r.questionId || !r.participantId) continue;
     if (!questionById.has(r.questionId)) continue;
-    responseMap.set(`${r.questionId}::${r.participantId}`, r);
+    liveResponseMap.set(`${r.questionId}::${r.participantId}`, r);
   }
 
-  const scoredQuestions = questions.filter(
-    (q) => mode === "quiz" && revealedSet.has(q.id) && Number.isInteger(q.correctIndex)
+  const getSealedMeta = (qid) => {
+    if (!revealedMeta) return null;
+    const entry = revealedMeta instanceof Map ? revealedMeta.get(qid) : revealedMeta[qid];
+    return entry && typeof entry === "object" ? entry : null;
+  };
+
+  const getEffectiveCorrectIndex = (q) => {
+    const sealed = getSealedMeta(q.id);
+    if (sealed && (sealed.correctIndex === null || Number.isInteger(sealed.correctIndex))) {
+      return sealed.correctIndex;
+    }
+    return q.correctIndex;
+  };
+
+  const getEffectivePoints = (q) => {
+    const sealed = getSealedMeta(q.id);
+    if (sealed && Number.isFinite(sealed.points)) return sealed.points;
+    return Number.isFinite(q.points) ? q.points : 100;
+  };
+
+  const getEffectiveResponse = (qid, participantId) => {
+    const sealed = getSealedMeta(qid);
+    if (sealed && sealed.lockedResponses && typeof sealed.lockedResponses === "object") {
+      return sealed.lockedResponses[participantId] || null;
+    }
+    return liveResponseMap.get(`${qid}::${participantId}`) || null;
+  };
+
+  const scoredQuestions = uniqueQuestions.filter(
+    (q) =>
+      mode === "quiz" &&
+      revealedSet.has(q.id) &&
+      Number.isInteger(getEffectiveCorrectIndex(q))
   );
 
   const rows = participants.map((p) => {
@@ -375,25 +445,26 @@ export function computeLeaderboard({
     let totalElapsedMs = 0;
     let timedAnswers = 0;
 
-    for (const q of questions) {
-      const r = responseMap.get(`${q.id}::${p.id}`);
+    for (const q of uniqueQuestions) {
+      const r = getEffectiveResponse(q.id, p.id);
       if (r && Array.isArray(r.optionIndices) && r.optionIndices.length > 0) {
         answeredCount += 1;
       }
-      if (mode !== "quiz" || !revealedSet.has(q.id) || !Number.isInteger(q.correctIndex)) {
+      const correctIdx = getEffectiveCorrectIndex(q);
+      if (mode !== "quiz" || !revealedSet.has(q.id) || !Number.isInteger(correctIdx)) {
         continue;
       }
       const isCorrect =
         Boolean(r) &&
         Array.isArray(r.optionIndices) &&
         r.optionIndices.length === 1 &&
-        r.optionIndices[0] === q.correctIndex;
+        r.optionIndices[0] === correctIdx;
 
       if (isCorrect) {
         correctCount += 1;
         streak += 1;
         if (streak > bestStreak) bestStreak = streak;
-        const base = Number.isFinite(q.points) ? q.points : 100;
+        const base = getEffectivePoints(q);
         let bonus = 0;
         const qTimer = Number(r.timerSeconds ?? timerSeconds) || 0;
         if (qTimer > 0 && Number.isFinite(r.elapsedMs)) {
@@ -513,11 +584,12 @@ export function getQuizSnapshot(doc) {
   const participantsMap = doc.getMap("quizParticipants");
   const responsesMap = doc.getMap("quizResponses");
   const revealedMap = doc.getMap("quizRevealed");
+  const locksMap = doc.getMap("quizLocks");
 
   const roundSeq = Number(metaMap.get("roundSeq")) || 1;
   const mode = QUIZ_MODES.includes(metaMap.get("mode")) ? metaMap.get("mode") : "quiz";
   const phase = QUIZ_PHASES.includes(metaMap.get("phase")) ? metaMap.get("phase") : "lobby";
-  const questions = questionsArr.toArray().map((q, i) => normalizeQuestion(q, i, mode));
+  const questions = deduplicateQuestions(questionsArr.toArray(), mode);
   const rawIndex = Number(metaMap.get("currentIndex")) || 0;
   const currentIndex =
     questions.length > 0 ? Math.max(0, Math.min(questions.length - 1, rawIndex)) : 0;
@@ -538,22 +610,68 @@ export function getQuizSnapshot(doc) {
     hostId: String(metaMap.get("hostId") || ""),
   };
 
+  // Derive host role dynamically from meta.hostId so peers never fight over role fields on failover
   const participants = [...participantsMap.values()]
     .filter((p) => p && typeof p.id === "string")
+    .map((p) => ({
+      ...p,
+      role: meta.hostId ? (p.id === meta.hostId ? "host" : "participant") : p.role,
+    }))
     .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0) || a.name.localeCompare(b.name));
 
-  const responses = [];
   const prefix = `${roundSeq}::`;
+  const liveResponses = [];
   for (const [key, val] of responsesMap.entries()) {
     if (key.startsWith(prefix) && val && typeof val.questionId === "string") {
-      responses.push(val);
+      liveResponses.push(val);
     }
   }
 
   const revealedIds = new Set();
+  const revealedMeta = new Map();
   for (const [key, val] of revealedMap.entries()) {
     if (val && key.startsWith(prefix)) {
-      revealedIds.add(key.slice(prefix.length));
+      const qid = key.slice(prefix.length);
+      revealedIds.add(qid);
+      if (typeof val === "object") {
+        revealedMeta.set(qid, val);
+      }
+    }
+  }
+
+  const lockedMeta = new Map();
+  for (const [key, val] of locksMap.entries()) {
+    if (val && typeof val === "object" && key.startsWith(prefix)) {
+      lockedMeta.set(key.slice(prefix.length), val);
+    }
+  }
+
+  // Resolve effective responses per question: sealed snapshot takes precedence over late CRDT writes
+  const responses = [];
+  const sealedQids = new Set();
+  for (const q of questions) {
+    const revEntry = revealedMeta.get(q.id);
+    const lockEntry = lockedMeta.get(q.id);
+    if (revEntry && revEntry.lockedResponses && typeof revEntry.lockedResponses === "object") {
+      sealedQids.add(q.id);
+      for (const r of Object.values(revEntry.lockedResponses)) {
+        if (r && r.questionId === q.id) responses.push(r);
+      }
+    } else if (
+      lockEntry &&
+      lockEntry.lockedResponses &&
+      typeof lockEntry.lockedResponses === "object" &&
+      (phase === "locked" || phase === "revealed" || q.id !== questions[currentIndex]?.id)
+    ) {
+      sealedQids.add(q.id);
+      for (const r of Object.values(lockEntry.lockedResponses)) {
+        if (r && r.questionId === q.id) responses.push(r);
+      }
+    }
+  }
+  for (const r of liveResponses) {
+    if (!sealedQids.has(r.questionId)) {
+      responses.push(r);
     }
   }
 
@@ -561,9 +679,23 @@ export function getQuizSnapshot(doc) {
   const currentRevealed = Boolean(
     currentQuestion && (phase === "revealed" || revealedIds.has(currentQuestion.id))
   );
+  const effectiveCurrentQuestion =
+    currentQuestion && currentRevealed && revealedMeta.has(currentQuestion.id)
+      ? {
+          ...currentQuestion,
+          correctIndex:
+            revealedMeta.get(currentQuestion.id).correctIndex !== undefined
+              ? revealedMeta.get(currentQuestion.id).correctIndex
+              : currentQuestion.correctIndex,
+          points:
+            Number.isFinite(revealedMeta.get(currentQuestion.id).points)
+              ? revealedMeta.get(currentQuestion.id).points
+              : currentQuestion.points,
+        }
+      : currentQuestion;
 
   const tally = computeTally({
-    question: currentQuestion,
+    question: effectiveCurrentQuestion,
     participants,
     responses,
     mode,
@@ -576,6 +708,7 @@ export function getQuizSnapshot(doc) {
     participants,
     responses,
     revealedIds,
+    revealedMeta,
     mode,
     timerSeconds: meta.timerSeconds,
   });
@@ -586,7 +719,9 @@ export function getQuizSnapshot(doc) {
     participants,
     responses,
     revealedIds,
-    currentQuestion,
+    revealedMeta,
+    lockedMeta,
+    currentQuestion: effectiveCurrentQuestion,
     currentRevealed,
     tally,
     leaderboard,
@@ -603,6 +738,8 @@ export function exportQuizState(doc) {
     participants: snap.participants,
     responses: snap.responses,
     revealedIds: [...snap.revealedIds],
+    revealedMeta: Object.fromEntries(snap.revealedMeta.entries()),
+    lockedMeta: Object.fromEntries(snap.lockedMeta.entries()),
   };
 }
 
@@ -613,6 +750,7 @@ export function importQuizState(doc, saved) {
   const participantsMap = doc.getMap("quizParticipants");
   const responsesMap = doc.getMap("quizResponses");
   const revealedMap = doc.getMap("quizRevealed");
+  const locksMap = doc.getMap("quizLocks");
 
   doc.transact(() => {
     const m = saved.meta;
@@ -633,10 +771,7 @@ export function importQuizState(doc, saved) {
 
     if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
     if (Array.isArray(saved.questions) && saved.questions.length > 0) {
-      questionsArr.insert(
-        0,
-        saved.questions.map((q, i) => normalizeQuestion(q, i, m.mode))
-      );
+      questionsArr.insert(0, deduplicateQuestions(saved.questions, m.mode));
     }
 
     for (const k of [...participantsMap.keys()]) participantsMap.delete(k);
@@ -656,9 +791,22 @@ export function importQuizState(doc, saved) {
     }
 
     for (const k of [...revealedMap.keys()]) revealedMap.delete(k);
+    if (saved.revealedMeta && typeof saved.revealedMeta === "object") {
+      for (const [qid, entry] of Object.entries(saved.revealedMeta)) {
+        revealedMap.set(revealedKey(roundSeq, qid), entry);
+      }
+    }
     if (Array.isArray(saved.revealedIds)) {
       for (const qid of saved.revealedIds) {
-        revealedMap.set(revealedKey(roundSeq, qid), true);
+        const key = revealedKey(roundSeq, qid);
+        if (!revealedMap.has(key)) revealedMap.set(key, true);
+      }
+    }
+
+    for (const k of [...locksMap.keys()]) locksMap.delete(k);
+    if (saved.lockedMeta && typeof saved.lockedMeta === "object") {
+      for (const [qid, entry] of Object.entries(saved.lockedMeta)) {
+        locksMap.set(revealedKey(roundSeq, qid), entry);
       }
     }
   });
@@ -677,12 +825,47 @@ export function createQuizRoom(doc = new Y.Doc()) {
   const participantsMap = doc.getMap("quizParticipants");
   const responsesMap = doc.getMap("quizResponses");
   const revealedMap = doc.getMap("quizRevealed");
+  const locksMap = doc.getMap("quizLocks");
 
   const getRoundSeq = () => Number(metaMap.get("roundSeq")) || 1;
 
   function clearRoundData() {
     for (const k of [...responsesMap.keys()]) responsesMap.delete(k);
     for (const k of [...revealedMap.keys()]) revealedMap.delete(k);
+    for (const k of [...locksMap.keys()]) locksMap.delete(k);
+  }
+
+  function snapshotResponsesForQuestion(roundSeq, questionId) {
+    const out = {};
+    const prefix = `${roundSeq}::${questionId}::`;
+    for (const [key, val] of responsesMap.entries()) {
+      if (key.startsWith(prefix) && val && val.participantId) {
+        out[val.participantId] = { ...val, optionIndices: [...(val.optionIndices || [])] };
+      }
+    }
+    return out;
+  }
+
+  function getUniqueQuestions() {
+    const mode = QUIZ_MODES.includes(metaMap.get("mode")) ? metaMap.get("mode") : "quiz";
+    return deduplicateQuestions(questionsArr.toArray(), mode);
+  }
+
+  function findRawIndexByUniqueIndex(uniqueIndex) {
+    const unique = getUniqueQuestions();
+    const target = unique[uniqueIndex];
+    if (!target) return -1;
+    const raw = questionsArr.toArray();
+    return raw.findIndex((q) => q?.id === target.id);
+  }
+
+  function setHostId(hostId) {
+    if (!hostId || typeof hostId !== "string") return { ok: false, reason: "missing_id" };
+    if (metaMap.get("hostId") === hostId) return { ok: true, changed: false };
+    doc.transact(() => {
+      metaMap.set("hostId", hostId);
+    });
+    return { ok: true, changed: true };
   }
 
   function ensureInitialized({
@@ -754,10 +937,10 @@ export function createQuizRoom(doc = new Y.Doc()) {
     if (!id) return { ok: false, reason: "missing_id" };
     const cleanName = String(name || "Participant").trim().slice(0, 48) || "Participant";
     const existing = participantsMap.get(id);
+    // Role is derived from meta.hostId in snapshots; never rewrite an existing entry solely for role
     if (
       existing &&
       existing.name === cleanName &&
-      existing.role === role &&
       Boolean(existing.isDemo) === Boolean(isDemo)
     ) {
       return { ok: true, changed: false };
@@ -766,7 +949,7 @@ export function createQuizRoom(doc = new Y.Doc()) {
       participantsMap.set(id, {
         id: String(id),
         name: cleanName,
-        role: role === "host" ? "host" : "participant",
+        role: existing?.role || (role === "host" ? "host" : "participant"),
         isDemo: Boolean(isDemo),
         joinedAt: existing?.joinedAt ?? nowMs,
         avatarColor: existing?.avatarColor || avatarColor || pickAvatarColor(id),
@@ -872,32 +1055,52 @@ export function createQuizRoom(doc = new Y.Doc()) {
   }
 
   function updateQuestion(index, patch) {
-    if (!Number.isInteger(index) || index < 0 || index >= questionsArr.length) {
+    const rawIdx = findRawIndexByUniqueIndex(index);
+    if (!Number.isInteger(index) || rawIdx < 0) {
       return { ok: false, reason: "out_of_range" };
     }
     const mode = metaMap.get("mode") || "quiz";
-    const current = questionsArr.get(index);
+    const current = questionsArr.get(rawIdx);
     const updated = normalizeQuestion({ ...current, ...patch, id: current.id }, index, mode);
     doc.transact(() => {
-      questionsArr.delete(index, 1);
-      questionsArr.insert(index, [updated]);
+      questionsArr.delete(rawIdx, 1);
+      questionsArr.insert(rawIdx, [updated]);
       metaMap.set("packId", "custom");
     });
     return { ok: true, question: updated };
   }
 
   function deleteQuestion(index) {
-    if (!Number.isInteger(index) || index < 0 || index >= questionsArr.length) {
+    const unique = getUniqueQuestions();
+    if (!Number.isInteger(index) || index < 0 || index >= unique.length) {
       return { ok: false, reason: "out_of_range" };
     }
+    const targetId = unique[index].id;
     doc.transact(() => {
-      questionsArr.delete(index, 1);
+      // Remove all copies of this question id from the raw Y.Array
+      for (let i = questionsArr.length - 1; i >= 0; i--) {
+        if (questionsArr.get(i)?.id === targetId) {
+          questionsArr.delete(i, 1);
+        }
+      }
+      const remainingCount = unique.length - 1;
       const curr = Number(metaMap.get("currentIndex")) || 0;
-      if (questionsArr.length === 0) {
+      const phase = metaMap.get("phase") || "lobby";
+      if (remainingCount === 0) {
         metaMap.set("currentIndex", 0);
         metaMap.set("phase", "lobby");
-      } else if (curr >= questionsArr.length) {
-        metaMap.set("currentIndex", questionsArr.length - 1);
+        metaMap.set("questionStartedAt", null);
+        metaMap.set("questionLockedAt", null);
+      } else if (index < curr) {
+        // Shift currentIndex down so the live question and its timer stay intact
+        metaMap.set("currentIndex", curr - 1);
+      } else if (index === curr) {
+        metaMap.set("currentIndex", Math.min(curr, remainingCount - 1));
+        if (phase === "active" || phase === "locked") {
+          metaMap.set("phase", "lobby");
+          metaMap.set("questionStartedAt", null);
+          metaMap.set("questionLockedAt", null);
+        }
       }
       metaMap.set("packId", "custom");
     });
@@ -964,12 +1167,16 @@ export function createQuizRoom(doc = new Y.Doc()) {
   }
 
   function startQuestion(index, nowMs = Date.now()) {
-    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const unique = getUniqueQuestions();
+    if (unique.length === 0) return { ok: false, reason: "empty_deck" };
     const target =
       Number.isInteger(index)
-        ? Math.max(0, Math.min(questionsArr.length - 1, index))
-        : Math.max(0, Math.min(questionsArr.length - 1, Number(metaMap.get("currentIndex")) || 0));
+        ? Math.max(0, Math.min(unique.length - 1, index))
+        : Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const q = unique[target];
+    const rKey = revealedKey(getRoundSeq(), q.id);
     doc.transact(() => {
+      locksMap.delete(rKey);
       metaMap.set("currentIndex", target);
       metaMap.set("phase", "active");
       metaMap.set("questionStartedAt", nowMs);
@@ -979,20 +1186,22 @@ export function createQuizRoom(doc = new Y.Doc()) {
   }
 
   function nextQuestion(nowMs = Date.now()) {
-    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const unique = getUniqueQuestions();
+    if (unique.length === 0) return { ok: false, reason: "empty_deck" };
     const curr = Number(metaMap.get("currentIndex")) || 0;
     const phase = metaMap.get("phase") || "lobby";
     if (phase === "lobby") {
       return startQuestion(0, nowMs);
     }
-    if (curr + 1 < questionsArr.length) {
+    if (curr + 1 < unique.length) {
       return startQuestion(curr + 1, nowMs);
     }
     return showLeaderboard();
   }
 
   function prevQuestion(nowMs = Date.now()) {
-    if (questionsArr.length === 0) return { ok: false, reason: "empty_deck" };
+    const unique = getUniqueQuestions();
+    if (unique.length === 0) return { ok: false, reason: "empty_deck" };
     const curr = Number(metaMap.get("currentIndex")) || 0;
     const target = Math.max(0, curr - 1);
     return startQuestion(target, nowMs);
@@ -1003,9 +1212,19 @@ export function createQuizRoom(doc = new Y.Doc()) {
     if (phase !== "active") {
       return { ok: false, reason: "not_active", phase };
     }
+    const unique = getUniqueQuestions();
+    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const q = unique[curr];
+    const roundSeq = getRoundSeq();
     doc.transact(() => {
       metaMap.set("phase", "locked");
       metaMap.set("questionLockedAt", nowMs);
+      if (q) {
+        locksMap.set(revealedKey(roundSeq, q.id), {
+          lockedAt: nowMs,
+          lockedResponses: snapshotResponsesForQuestion(roundSeq, q.id),
+        });
+      }
     });
     return { ok: true, phase: "locked" };
   }
@@ -1015,7 +1234,15 @@ export function createQuizRoom(doc = new Y.Doc()) {
     if (phase !== "locked" && phase !== "revealed") {
       return { ok: false, reason: "cannot_reopen", phase };
     }
+    const unique = getUniqueQuestions();
+    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const q = unique[curr];
+    const rKey = q ? revealedKey(getRoundSeq(), q.id) : null;
     doc.transact(() => {
+      if (rKey) {
+        locksMap.delete(rKey);
+        if (phase === "revealed") revealedMap.delete(rKey);
+      }
       metaMap.set("phase", "active");
       metaMap.set("questionStartedAt", nowMs);
       metaMap.set("questionLockedAt", null);
@@ -1028,15 +1255,28 @@ export function createQuizRoom(doc = new Y.Doc()) {
     if (phase !== "active" && phase !== "locked") {
       return { ok: false, reason: "invalid_phase", phase };
     }
-    const curr = Number(metaMap.get("currentIndex")) || 0;
-    const q = questionsArr.get(curr);
+    const unique = getUniqueQuestions();
+    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const q = unique[curr];
     if (!q) return { ok: false, reason: "empty_deck" };
+    const roundSeq = getRoundSeq();
+    const rKey = revealedKey(roundSeq, q.id);
+    const existingLock = locksMap.get(rKey);
+    const sealedResponses =
+      existingLock?.lockedResponses && typeof existingLock.lockedResponses === "object"
+        ? existingLock.lockedResponses
+        : snapshotResponsesForQuestion(roundSeq, q.id);
     doc.transact(() => {
       if (!metaMap.get("questionLockedAt")) {
         metaMap.set("questionLockedAt", nowMs);
       }
       metaMap.set("phase", "revealed");
-      revealedMap.set(revealedKey(getRoundSeq(), q.id), true);
+      revealedMap.set(rKey, {
+        revealedAt: nowMs,
+        correctIndex: q.correctIndex,
+        points: q.points,
+        lockedResponses: sealedResponses,
+      });
     });
     return { ok: true, phase: "revealed", questionId: q.id };
   }
@@ -1076,8 +1316,9 @@ export function createQuizRoom(doc = new Y.Doc()) {
     if (!participantId || typeof participantId !== "string") {
       return { ok: false, reason: "missing_participant" };
     }
-    const currIndex = Number(metaMap.get("currentIndex")) || 0;
-    const question = questionsArr.get(currIndex);
+    const unique = getUniqueQuestions();
+    const currIndex = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const question = unique[currIndex];
     if (!question) {
       return { ok: false, reason: "empty_deck" };
     }
@@ -1255,6 +1496,7 @@ export function createQuizRoom(doc = new Y.Doc()) {
     getSnapshot: () => getQuizSnapshot(doc),
     subscribe: (fn) => subscribeQuiz(doc, fn),
     ensureInitialized,
+    setHostId,
     addParticipant,
     removeParticipant,
     seedDemoParticipants,
