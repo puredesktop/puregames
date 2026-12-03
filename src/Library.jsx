@@ -1,4 +1,5 @@
 import { VectorPreview } from "./VectorArena.jsx";
+import { QuizPreview } from "./QuizArena.jsx";
 import { HalloweenPreview } from "./HalloweenArena.jsx";
 import { LetterPreview } from "./LetterArena.jsx";
 import { TetherPreview } from "./TetherArena.jsx";
@@ -154,6 +155,7 @@ export function Library({
   onSelect,
 }) {
   const vector = room.game === "vector",
+    quiz = room.game === "quiz",
     halloween = room.game === "halloween",
     solo = room.game === "letters",
     letters = room.game === "letters",
@@ -194,6 +196,13 @@ export function Library({
                     stroke="currentColor"
                     strokeWidth="1.5"
                   />
+                </svg>
+              ) : game === "quiz" ? (
+                <svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+                  <rect x="7" y="22" width="6" height="11" stroke="currentColor" strokeWidth="2" />
+                  <rect x="17" y="13" width="6" height="20" fill="currentColor" />
+                  <rect x="27" y="18" width="6" height="15" stroke="currentColor" strokeWidth="2" />
+                  <path d="M7 9h14M25 9l3 3 5-6" stroke="currentColor" strokeWidth="2" />
                 </svg>
               ) : game === "halloween" ? (
                 <svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
@@ -319,7 +328,9 @@ export function Library({
             <span>
               <strong>
                 {GAMES[game].name}
-                {game === "vector" && <em className="library-new">NEW</em>}
+                {(game === "vector" || game === "quiz") && (
+                  <em className="library-new">NEW</em>
+                )}
               </strong>
               <small>{GAMES[game].subtitle}</small>
             </span>
@@ -338,7 +349,9 @@ export function Library({
             <div className="game-mode-labels" aria-label="Supported play modes">
               <span className="mode-live">
                 <i aria-hidden="true" />
-                {solo
+                {quiz
+                  ? "Live Yjs room"
+                  : solo
                   ? halloween
                     ? "First-person horror"
                     : vector
@@ -350,7 +363,9 @@ export function Library({
               </span>
               <span className="mode-agent">
                 <RibbonMark />
-                {halloween || vector
+                {quiz
+                  ? "Offline demo ready"
+                  : halloween || vector
                   ? "Solo or with friends"
                   : solo
                   ? "Offline ready"
@@ -361,7 +376,9 @@ export function Library({
             </div>
           </div>
           <span className="library-player-count">
-            {halloween || vector
+            {quiz
+              ? "1–50 players"
+              : halloween || vector
               ? "1–4 players"
               : solo
               ? "1 player"
@@ -372,6 +389,8 @@ export function Library({
           <div className="library-preview">
             {vector ? (
               <VectorPreview />
+            ) : quiz ? (
+              <QuizPreview />
             ) : halloween ? (
               <HalloweenPreview />
             ) : letters ? (
@@ -392,7 +411,9 @@ export function Library({
             <div className="preview-caption">
               <span>
                 <i />{" "}
-                {halloween
+                {quiz
+                  ? "Live Yjs quiz & poll room"
+                  : halloween
                   ? "After midnight on Gourd Street"
                   : letters
                   ? "Eight original themed boards"
@@ -414,7 +435,13 @@ export function Library({
             </div>
             <div className="library-setting" hidden={halloween}>
               <span className="library-section-label">
-                {vector ? "Difficulty" : coop || letters ? "Mode" : "Arena"}
+                {quiz
+                  ? "Start in"
+                  : vector
+                  ? "Difficulty"
+                  : coop || letters
+                  ? "Mode"
+                  : "Arena"}
               </span>
               <div className="library-arena-options">
                 {["open", "islands"].map((arena) => (
@@ -430,7 +457,11 @@ export function Library({
                   >
                     <span
                       className={`arena-mini ${
-                        letters
+                        quiz
+                          ? arena === "open"
+                            ? "quiz-scored"
+                            : "quiz-poll"
+                          : letters
                           ? arena === "open"
                             ? "word-relaxed"
                             : "word-timed"
@@ -459,15 +490,19 @@ export function Library({
                 ))}
               </div>
             </div>
-            {solo || halloween || vector ? (
+            {solo || halloween || vector || quiz ? (
               <div className="letter-solo-note">
-                {halloween
+                {quiz
+                  ? "Host live or preview offline."
+                  : halloween
                   ? "Six doors. One way out."
                   : vector
                   ? "Your cockpit. Your wing."
                   : "Your own pace. Your own discoveries."}
                 <br />
-                {halloween
+                {quiz
+                  ? "Switch between Quiz Mode and Live Poll, simulate demo votes on one device, or invite up to 50 teammates through PureServer."
+                  : halloween
                   ? "Explore alone offline, or invite up to three teammates through PureServer. Share the relics. Keep each other in sight."
                   : vector
                   ? "Fly solo offline, or invite up to three teammates through PureServer. Separate cockpits. One shared mission."
@@ -513,7 +548,11 @@ export function Library({
           </aside>
         </div>
         <footer className="library-shortcuts">
-          {vector ? (
+          {quiz ? (
+            <span>
+              <kbd>1–6</kbd> Pick option in Participant View
+            </span>
+          ) : vector ? (
             <span>
               <kbd>Arrows / WASD / Mouse</kbd> Steer <kbd>Space</kbd> Fire{" "}
               <kbd>R</kbd> Seeker
@@ -545,7 +584,7 @@ export function Library({
               <kbd>→</kbd> Steer
             </span>
           )}
-          {words || letters ? (
+          {quiz ? null : words || letters ? (
             <span>
               <kbd>Enter</kbd> Add word
             </span>

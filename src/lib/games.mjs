@@ -13,6 +13,20 @@ export const GAMES = {
       "Fighters dive and cross your nose. Break away from incoming volleys, chase quick kills for chain bonuses, and clear all three sectors to destroy the Lattice Ark. Release fire to cool the cannons. Shields recharge after seven seconds without damage. Each sector restores shields and two seekers. Collect cyan shield cells from wrecks to restore shield and boost. Avoid red bolts and debris; follow the radar and contact arrow to find ships behind you. Wingmates cannot damage each other. A downed pilot returns after eight seconds if a wingmate survives; losing the entire wing ends the mission.",
     ],
   },
+  quiz: {
+    name: "Quizzes & Polls",
+    subtitle: "Live Yjs multiplayer quiz & poll rooms",
+    genre: "1–50 players · Live Yjs · Quiz & Poll",
+    tagline: "Ask the room. See the answer live.",
+    description:
+      "Run scored multiplayer trivia or instant team polls in a shared Yjs room. Host with live timers, answer reveals, and instant results charts—or preview solo in offline single-device demo mode.",
+    arenas: { open: "Quiz Mode", islands: "Live Poll" },
+    goal: "Live tally · Instant chart · Leaderboard",
+    rules: [
+      "Switch between Quiz Mode (scored multiple-choice with optional timer, answer reveal, and live leaderboard) and Live Poll Mode (instant single- or multi-choice voting).",
+      "Pick a built-in pack, edit custom questions, or paste Markdown notes. Toggle Host View / Participant View and use Simulate Votes to experience live tallies offline, or invite teammates over PureServer.",
+    ],
+  },
   halloween: {
     retired: true,
     name: "Gourd Street",

@@ -19,11 +19,12 @@ export function sessionSummary(state, present) {
       bot: p.bot,
       connected: p.bot || connected.has(p.id),
     })),
-    capacity: isSoloGame(state.game) ? 1 : 4,
+    capacity: isSoloGame(state.game) ? 1 : state.game === "quiz" ? 50 : 4,
     joinable:
       !isSoloGame(state.game) &&
       !state.ended &&
-      state.phase === "lobby" &&
-      state.seats.length < 4,
+      (state.game === "quiz"
+        ? state.seats.length < 50
+        : state.phase === "lobby" && state.seats.length < 4),
   };
 }
