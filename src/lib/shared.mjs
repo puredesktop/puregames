@@ -72,6 +72,7 @@ export function connectRoom({
     onChange({
       state: snapshot(),
       id,
+      user: me,
       host: host(),
       peers: peers(),
       connected: ready,
@@ -152,9 +153,24 @@ export function connectRoom({
               const initialRoom = saved?.state
                 ? { ...saved.state, paused: true }
                 : createRoom(name, me, saved?.game);
+              if (!saved?.state && saved?.arena && ["open", "islands"].includes(saved.arena)) {
+                initialRoom.arena = saved.arena;
+              }
               map.set("state", initialRoom);
               if (saved?.quizState) {
-                importQuizState(doc, saved.quizState);
+                importQuizState(doc, {
+                  ...saved.quizState,
+                  meta: {
+                    ...saved.quizState.meta,
+                    hostId: canonicalParticipantId(me, id),
+                  },
+                });
+                createQuizRoom(doc).addParticipant({
+                  id: canonicalParticipantId(me, id),
+                  name: me.name || "Host",
+                  role: "host",
+                  isDemo: false,
+                });
               } else if (initialRoom.game === "quiz") {
                 createQuizRoom(doc).ensureInitialized({
                   packId:

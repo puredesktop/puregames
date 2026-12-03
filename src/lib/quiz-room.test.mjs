@@ -158,15 +158,15 @@ test("duplicate-vote prevention, in-place vote updates, closed-phase rejections,
 
   // Reject invalid options and multi-select in Quiz mode
   assert.equal(
-    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [-1] }).reason,
+    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [-1], nowMs: 1500 }).reason,
     "invalid_option"
   );
   assert.equal(
-    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [99] }).reason,
+    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [99], nowMs: 1500 }).reason,
     "invalid_option"
   );
   assert.equal(
-    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [0, 1] }).reason,
+    room.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [0, 1], nowMs: 1500 }).reason,
     "multi_not_allowed"
   );
 
@@ -625,4 +625,85 @@ test("autoLockExpiredQuiz locks expired timers independently, deleting earlier q
   assert.equal(room.getSnapshot().meta.phase, "locked");
 
   doc.destroy();
+});
+
+test("atomic stage prevents cross-question reveal corruption, timer deadline rejects late votes, reopen prunes delayed votes, and revealed questions stay read-only with frozen options", () => {
+  const docA = new Y.Doc();
+  const docB = new Y.Doc();
+  const roomA = createQuizRoom(docA);
+  const roomB = createQuizRoom(docB);
+
+  roomA.ensureInitialized({ packId: "science-trivia", host: { id: "h", name: "Host" }, nowMs: 100 });
+  roomA.addParticipant({ id: "p1", name: "Maya", nowMs: 101 });
+  roomA.startQuestion(0, 1000);
+  syncDocs(docA, docB);
+
+  const q1 = roomA.getSnapshot().currentQuestion;
+
+  // 1. Timer deadline enforced directly in submitVote (1ms past 20s deadline rejected)
+  const expiredVote = roomA.submitVote({
+    participantId: "p1",
+    questionId: q1.id,
+    optionIndices: [q1.correctIndex],
+    nowMs: 21001,
+  });
+  assert.equal(expiredVote.ok, false);
+  assert.equal(expiredVote.reason, "timer_expired");
+
+  // On-time vote succeeds
+  const onTime = roomA.submitVote({
+    participantId: "p1",
+    questionId: q1.id,
+    optionIndices: [q1.correctIndex],
+    nowMs: 5000,
+  });
+  assert.equal(onTime.ok, true);
+  syncDocs(docA, docB);
+
+  // 2. Concurrent reveal Q1 on A vs advance to Q2 on B: atomic stage NEVER yields Q2 in revealed phase!
+  roomA.revealAnswer(6000);
+  roomB.nextQuestion(6001);
+  syncDocs(docA, docB);
+  const snapA = roomA.getSnapshot();
+  assert.equal(
+    !(snapA.meta.currentIndex === 1 && snapA.meta.phase === "revealed"),
+    true,
+    "atomic stage must never combine Q2 index with Q1 revealed phase"
+  );
+
+  // 3. Revisiting already-revealed Q1 opens read-only in revealed phase and rejects score-changing votes
+  const revisit = roomA.startQuestion(0, 7000);
+  assert.equal(revisit.phase, "revealed");
+  assert.equal(
+    roomA.submitVote({ participantId: "p1", questionId: q1.id, optionIndices: [0], nowMs: 7100 }).ok,
+    false
+  );
+
+  // 4. Editing revealed Q1 options preserves frozen option text and correct label in chart
+  const origCorrectText = q1.options[q1.correctIndex];
+  roomA.updateQuestion(0, { options: q1.options.slice(1), correctIndex: 0 });
+  const afterOptEdit = roomA.getSnapshot();
+  assert.equal(afterOptEdit.tally.options.find((o) => o.isCorrect)?.text, origCorrectText);
+
+  // 5. Delayed vote while locked does NOT reappear in Poll Summary OR after reopenVoting
+  roomA.loadPack("team-retro");
+  roomA.startQuestion(0, 10000);
+  syncDocs(docA, docB);
+  const pollQ = roomA.getSnapshot().currentQuestion;
+  roomA.lockVoting(11000);
+  // Stale peer B submits delayed vote while A already locked
+  roomB.submitVote({ participantId: "p1", questionId: pollQ.id, optionIndices: [0], nowMs: 11500 });
+  syncDocs(docA, docB);
+  assert.equal(roomA.getSnapshot().tally.respondentCount, 0);
+  // Opening summary still sees 0 (not 1!)
+  roomA.showLeaderboard();
+  assert.equal(roomA.getSnapshot().responses.filter((r) => r.questionId === pollQ.id).length, 0);
+  // Reopening voting prunes the delayed vote instead of letting it materialize
+  roomA.startQuestion(0, 12000);
+  roomA.lockVoting(12100);
+  roomA.reopenVoting(12200);
+  assert.equal(roomA.getSnapshot().tally.respondentCount, 0);
+
+  docA.destroy();
+  docB.destroy();
 });

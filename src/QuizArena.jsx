@@ -677,6 +677,7 @@ export function QuizArena({
   remoteDoc = null,
   localDoc = null,
   remote = false,
+  remoteUser = null,
   code = "",
   id = "local",
   peers = null,
@@ -703,7 +704,7 @@ export function QuizArena({
   }, []);
 
   const room = useMemo(() => createQuizRoom(activeDoc), [activeDoc]);
-  const selfPeer = remote ? peers?.get(id) : null;
+  const selfPeer = remote ? remoteUser || peers?.get(id) : null;
   const canonicalSelfId = remote
     ? canonicalParticipantId(selfPeer, id)
     : id || "local";
@@ -865,7 +866,7 @@ export function QuizArena({
     Boolean(currentQuestion?.multiSelect || meta.allowMultiChoice);
 
   const castVote = (optionIndex) => {
-    if (!currentQuestion || meta.phase !== "active") return;
+    if (!currentQuestion || meta.phase !== "active" || !connected) return;
     let nextIndices;
     if (isMultiChoice) {
       const exists = mySelected.includes(optionIndex);
@@ -899,7 +900,7 @@ export function QuizArena({
 
   // Keyboard shortcuts (1-6) in Participant View when active
   useEffect(() => {
-    if (isHostView || meta.phase !== "active" || editorOpen || notesOpen) return undefined;
+    if (isHostView || meta.phase !== "active" || !connected || editorOpen || notesOpen) return undefined;
     const onKeyDown = (e) => {
       const tag = e.target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -1612,7 +1613,7 @@ export function QuizArena({
                               showWrong ? "is-wrong" : ""
                             }`}
                             aria-pressed={selected}
-                            disabled={meta.phase !== "active"}
+                            disabled={meta.phase !== "active" || !connected}
                             onClick={() => castVote(idx)}
                           >
                             <span className="quiz-option-key">

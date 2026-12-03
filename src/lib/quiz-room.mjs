@@ -82,10 +82,12 @@ function deduplicateQuestions(rawList, mode = "quiz") {
 export function autoLockExpiredQuiz(doc, nowMs = Date.now()) {
   const metaMap = doc.getMap("quizMeta");
   if (!metaMap.get("initialized")) return false;
-  if (metaMap.get("phase") !== "active") return false;
+  const stage = metaMap.get("stage");
+  const phase = stage?.phase ?? metaMap.get("phase");
+  if (phase !== "active") return false;
   const duration = Number(metaMap.get("timerSeconds")) || 0;
   if (duration <= 0) return false;
-  const startedAt = Number(metaMap.get("questionStartedAt"));
+  const startedAt = Number(stage?.questionStartedAt ?? metaMap.get("questionStartedAt"));
   if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
   if (nowMs - startedAt < duration * 1000) return false;
   return createQuizRoom(doc).lockVoting(nowMs).ok;
@@ -588,11 +590,27 @@ export function getQuizSnapshot(doc) {
 
   const roundSeq = Number(metaMap.get("roundSeq")) || 1;
   const mode = QUIZ_MODES.includes(metaMap.get("mode")) ? metaMap.get("mode") : "quiz";
-  const phase = QUIZ_PHASES.includes(metaMap.get("phase")) ? metaMap.get("phase") : "lobby";
+  const stage = metaMap.get("stage");
+  const rawPhase =
+    stage && typeof stage === "object" && QUIZ_PHASES.includes(stage.phase)
+      ? stage.phase
+      : metaMap.get("phase");
+  const phase = QUIZ_PHASES.includes(rawPhase) ? rawPhase : "lobby";
   const questions = deduplicateQuestions(questionsArr.toArray(), mode);
-  const rawIndex = Number(metaMap.get("currentIndex")) || 0;
+  const rawIndex =
+    stage && typeof stage === "object" && Number.isInteger(stage.currentIndex)
+      ? stage.currentIndex
+      : Number(metaMap.get("currentIndex")) || 0;
   const currentIndex =
     questions.length > 0 ? Math.max(0, Math.min(questions.length - 1, rawIndex)) : 0;
+  const questionStartedAt =
+    stage && typeof stage === "object" && stage.questionStartedAt !== undefined
+      ? stage.questionStartedAt
+      : metaMap.get("questionStartedAt") ?? null;
+  const questionLockedAt =
+    stage && typeof stage === "object" && stage.questionLockedAt !== undefined
+      ? stage.questionLockedAt
+      : metaMap.get("questionLockedAt") ?? null;
 
   const meta = {
     initialized: Boolean(metaMap.get("initialized")),
@@ -603,8 +621,8 @@ export function getQuizSnapshot(doc) {
     packTitle: String(metaMap.get("packTitle") || "Science & Research Trivia"),
     roomCode: String(metaMap.get("roomCode") || "LIVE01"),
     timerSeconds: Number(metaMap.get("timerSeconds")) || 0,
-    questionStartedAt: metaMap.get("questionStartedAt") ?? null,
-    questionLockedAt: metaMap.get("questionLockedAt") ?? null,
+    questionStartedAt,
+    questionLockedAt,
     allowMultiChoice: Boolean(metaMap.get("allowMultiChoice")),
     roundSeq,
     hostId: String(metaMap.get("hostId") || ""),
@@ -646,7 +664,7 @@ export function getQuizSnapshot(doc) {
     }
   }
 
-  // Resolve effective responses per question: sealed snapshot takes precedence over late CRDT writes
+  // Resolve effective responses per question: sealed reveal/lock snapshots ALWAYS take precedence over late CRDT writes
   const responses = [];
   const sealedQids = new Set();
   for (const q of questions) {
@@ -660,8 +678,7 @@ export function getQuizSnapshot(doc) {
     } else if (
       lockEntry &&
       lockEntry.lockedResponses &&
-      typeof lockEntry.lockedResponses === "object" &&
-      (phase === "locked" || phase === "revealed" || q.id !== questions[currentIndex]?.id)
+      typeof lockEntry.lockedResponses === "object"
     ) {
       sealedQids.add(q.id);
       for (const r of Object.values(lockEntry.lockedResponses)) {
@@ -679,18 +696,23 @@ export function getQuizSnapshot(doc) {
   const currentRevealed = Boolean(
     currentQuestion && (phase === "revealed" || revealedIds.has(currentQuestion.id))
   );
+  const frozenReveal =
+    currentQuestion && currentRevealed ? revealedMeta.get(currentQuestion.id) : null;
   const effectiveCurrentQuestion =
-    currentQuestion && currentRevealed && revealedMeta.has(currentQuestion.id)
+    currentQuestion && frozenReveal
       ? {
           ...currentQuestion,
+          options:
+            Array.isArray(frozenReveal.options) && frozenReveal.options.length >= 2
+              ? frozenReveal.options
+              : currentQuestion.options,
           correctIndex:
-            revealedMeta.get(currentQuestion.id).correctIndex !== undefined
-              ? revealedMeta.get(currentQuestion.id).correctIndex
+            frozenReveal.correctIndex !== undefined
+              ? frozenReveal.correctIndex
               : currentQuestion.correctIndex,
-          points:
-            Number.isFinite(revealedMeta.get(currentQuestion.id).points)
-              ? revealedMeta.get(currentQuestion.id).points
-              : currentQuestion.points,
+          points: Number.isFinite(frozenReveal.points)
+            ? frozenReveal.points
+            : currentQuestion.points,
         }
       : currentQuestion;
 
@@ -757,14 +779,24 @@ export function importQuizState(doc, saved) {
     const roundSeq = Number(m.roundSeq) || 1;
     metaMap.set("initialized", true);
     metaMap.set("mode", QUIZ_MODES.includes(m.mode) ? m.mode : "quiz");
-    metaMap.set("phase", QUIZ_PHASES.includes(m.phase) ? m.phase : "lobby");
-    metaMap.set("currentIndex", Number(m.currentIndex) || 0);
+    const restoredPhase = QUIZ_PHASES.includes(m.phase) ? m.phase : "lobby";
+    const restoredIndex = Number(m.currentIndex) || 0;
+    const restoredStart = m.questionStartedAt ?? null;
+    const restoredLock = m.questionLockedAt ?? null;
+    metaMap.set("phase", restoredPhase);
+    metaMap.set("currentIndex", restoredIndex);
+    metaMap.set("stage", {
+      phase: restoredPhase,
+      currentIndex: restoredIndex,
+      questionStartedAt: restoredStart,
+      questionLockedAt: restoredLock,
+    });
     metaMap.set("packId", String(m.packId || "science-trivia"));
     metaMap.set("packTitle", String(m.packTitle || "Quiz Room"));
     metaMap.set("roomCode", String(m.roomCode || generateRoomCode()));
     metaMap.set("timerSeconds", Number(m.timerSeconds) || 0);
-    metaMap.set("questionStartedAt", m.questionStartedAt ?? null);
-    metaMap.set("questionLockedAt", m.questionLockedAt ?? null);
+    metaMap.set("questionStartedAt", restoredStart);
+    metaMap.set("questionLockedAt", restoredLock);
     metaMap.set("allowMultiChoice", Boolean(m.allowMultiChoice));
     metaMap.set("roundSeq", roundSeq);
     metaMap.set("hostId", String(m.hostId || ""));
@@ -859,6 +891,42 @@ export function createQuizRoom(doc = new Y.Doc()) {
     return raw.findIndex((q) => q?.id === target.id);
   }
 
+  function getStage() {
+    const s = metaMap.get("stage");
+    return {
+      phase:
+        s && typeof s === "object" && QUIZ_PHASES.includes(s.phase)
+          ? s.phase
+          : metaMap.get("phase") || "lobby",
+      currentIndex:
+        s && typeof s === "object" && Number.isInteger(s.currentIndex)
+          ? s.currentIndex
+          : Number(metaMap.get("currentIndex")) || 0,
+      questionStartedAt:
+        s && typeof s === "object" && s.questionStartedAt !== undefined
+          ? s.questionStartedAt
+          : metaMap.get("questionStartedAt") ?? null,
+      questionLockedAt:
+        s && typeof s === "object" && s.questionLockedAt !== undefined
+          ? s.questionLockedAt
+          : metaMap.get("questionLockedAt") ?? null,
+    };
+  }
+
+  function writeStage(next) {
+    const stageObj = {
+      phase: next.phase,
+      currentIndex: next.currentIndex,
+      questionStartedAt: next.questionStartedAt ?? null,
+      questionLockedAt: next.questionLockedAt ?? null,
+    };
+    metaMap.set("stage", stageObj);
+    metaMap.set("phase", stageObj.phase);
+    metaMap.set("currentIndex", stageObj.currentIndex);
+    metaMap.set("questionStartedAt", stageObj.questionStartedAt);
+    metaMap.set("questionLockedAt", stageObj.questionLockedAt);
+  }
+
   function setHostId(hostId) {
     if (!hostId || typeof hostId !== "string") return { ok: false, reason: "missing_id" };
     if (metaMap.get("hostId") === hostId) return { ok: true, changed: false };
@@ -885,14 +953,16 @@ export function createQuizRoom(doc = new Y.Doc()) {
     doc.transact(() => {
       metaMap.set("initialized", true);
       metaMap.set("mode", pack.mode);
-      metaMap.set("phase", "lobby");
-      metaMap.set("currentIndex", 0);
+      writeStage({
+        phase: "lobby",
+        currentIndex: 0,
+        questionStartedAt: null,
+        questionLockedAt: null,
+      });
       metaMap.set("packId", pack.id);
       metaMap.set("packTitle", pack.title);
       metaMap.set("roomCode", generateRoomCode(roomCode));
       metaMap.set("timerSeconds", pack.timerSeconds);
-      metaMap.set("questionStartedAt", null);
-      metaMap.set("questionLockedAt", null);
       metaMap.set("allowMultiChoice", false);
       metaMap.set("roundSeq", 1);
       metaMap.set("hostId", host?.id || "host-local");
@@ -1027,13 +1097,15 @@ export function createQuizRoom(doc = new Y.Doc()) {
     doc.transact(() => {
       clearRoundData();
       metaMap.set("mode", pack.mode);
-      metaMap.set("phase", "lobby");
-      metaMap.set("currentIndex", 0);
+      writeStage({
+        phase: "lobby",
+        currentIndex: 0,
+        questionStartedAt: null,
+        questionLockedAt: null,
+      });
       metaMap.set("packId", pack.id);
       metaMap.set("packTitle", pack.title);
       metaMap.set("timerSeconds", pack.timerSeconds);
-      metaMap.set("questionStartedAt", null);
-      metaMap.set("questionLockedAt", null);
       metaMap.set("roundSeq", getRoundSeq() + 1);
       if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
       questionsArr.insert(
@@ -1084,22 +1156,31 @@ export function createQuizRoom(doc = new Y.Doc()) {
         }
       }
       const remainingCount = unique.length - 1;
-      const curr = Number(metaMap.get("currentIndex")) || 0;
-      const phase = metaMap.get("phase") || "lobby";
+      const st = getStage();
       if (remainingCount === 0) {
-        metaMap.set("currentIndex", 0);
-        metaMap.set("phase", "lobby");
-        metaMap.set("questionStartedAt", null);
-        metaMap.set("questionLockedAt", null);
-      } else if (index < curr) {
+        writeStage({
+          phase: "lobby",
+          currentIndex: 0,
+          questionStartedAt: null,
+          questionLockedAt: null,
+        });
+      } else if (index < st.currentIndex) {
         // Shift currentIndex down so the live question and its timer stay intact
-        metaMap.set("currentIndex", curr - 1);
-      } else if (index === curr) {
-        metaMap.set("currentIndex", Math.min(curr, remainingCount - 1));
-        if (phase === "active" || phase === "locked") {
-          metaMap.set("phase", "lobby");
-          metaMap.set("questionStartedAt", null);
-          metaMap.set("questionLockedAt", null);
+        writeStage({
+          ...st,
+          currentIndex: st.currentIndex - 1,
+        });
+      } else if (index === st.currentIndex) {
+        const nextIdx = Math.min(st.currentIndex, remainingCount - 1);
+        if (st.phase === "active" || st.phase === "locked") {
+          writeStage({
+            phase: "lobby",
+            currentIndex: nextIdx,
+            questionStartedAt: null,
+            questionLockedAt: null,
+          });
+        } else {
+          writeStage({ ...st, currentIndex: nextIdx });
         }
       }
       metaMap.set("packId", "custom");
@@ -1135,10 +1216,12 @@ export function createQuizRoom(doc = new Y.Doc()) {
         metaMap.set("packId", "custom");
         metaMap.set("packTitle", parsed.title);
         metaMap.set("mode", targetMode);
-        metaMap.set("phase", "lobby");
-        metaMap.set("currentIndex", 0);
-        metaMap.set("questionStartedAt", null);
-        metaMap.set("questionLockedAt", null);
+        writeStage({
+          phase: "lobby",
+          currentIndex: 0,
+          questionStartedAt: null,
+          questionLockedAt: null,
+        });
         metaMap.set("roundSeq", getRoundSeq() + 1);
         if (questionsArr.length > 0) questionsArr.delete(0, questionsArr.length);
         questionsArr.insert(0, parsed.questions);
@@ -1158,29 +1241,68 @@ export function createQuizRoom(doc = new Y.Doc()) {
   // --- State machine transitions ---
 
   function openLobby() {
+    const curr = getStage();
     doc.transact(() => {
-      metaMap.set("phase", "lobby");
-      metaMap.set("questionStartedAt", null);
-      metaMap.set("questionLockedAt", null);
+      writeStage({
+        phase: "lobby",
+        currentIndex: curr.currentIndex,
+        questionStartedAt: null,
+        questionLockedAt: null,
+      });
     });
     return { ok: true, phase: "lobby" };
+  }
+
+  function pruneUnsealedResponses(roundSeq, questionId, sealed) {
+    if (!sealed || typeof sealed !== "object") return;
+    const prefix = `${roundSeq}::${questionId}::`;
+    for (const key of [...responsesMap.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const pid = key.slice(prefix.length);
+      if (!Object.hasOwn(sealed, pid)) {
+        responsesMap.delete(key);
+      } else {
+        responsesMap.set(key, sealed[pid]);
+      }
+    }
   }
 
   function startQuestion(index, nowMs = Date.now()) {
     const unique = getUniqueQuestions();
     if (unique.length === 0) return { ok: false, reason: "empty_deck" };
+    const st = getStage();
     const target =
       Number.isInteger(index)
         ? Math.max(0, Math.min(unique.length - 1, index))
-        : Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+        : Math.max(0, Math.min(unique.length - 1, st.currentIndex));
     const q = unique[target];
-    const rKey = revealedKey(getRoundSeq(), q.id);
+    const roundSeq = getRoundSeq();
+    const rKey = revealedKey(roundSeq, q.id);
+    // Already-revealed questions open read-only in revealed phase so scores cannot be altered after the answer was shown
+    if (revealedMap.has(rKey)) {
+      const rev = revealedMap.get(rKey);
+      doc.transact(() => {
+        writeStage({
+          phase: "revealed",
+          currentIndex: target,
+          questionStartedAt: st.questionStartedAt,
+          questionLockedAt: rev?.revealedAt ?? nowMs,
+        });
+      });
+      return { ok: true, phase: "revealed", currentIndex: target };
+    }
     doc.transact(() => {
+      const existingLock = locksMap.get(rKey);
+      if (existingLock?.lockedResponses) {
+        pruneUnsealedResponses(roundSeq, q.id, existingLock.lockedResponses);
+      }
       locksMap.delete(rKey);
-      metaMap.set("currentIndex", target);
-      metaMap.set("phase", "active");
-      metaMap.set("questionStartedAt", nowMs);
-      metaMap.set("questionLockedAt", null);
+      writeStage({
+        phase: "active",
+        currentIndex: target,
+        questionStartedAt: nowMs,
+        questionLockedAt: null,
+      });
     });
     return { ok: true, phase: "active", currentIndex: target };
   }
@@ -1188,13 +1310,12 @@ export function createQuizRoom(doc = new Y.Doc()) {
   function nextQuestion(nowMs = Date.now()) {
     const unique = getUniqueQuestions();
     if (unique.length === 0) return { ok: false, reason: "empty_deck" };
-    const curr = Number(metaMap.get("currentIndex")) || 0;
-    const phase = metaMap.get("phase") || "lobby";
-    if (phase === "lobby") {
+    const st = getStage();
+    if (st.phase === "lobby") {
       return startQuestion(0, nowMs);
     }
-    if (curr + 1 < unique.length) {
-      return startQuestion(curr + 1, nowMs);
+    if (st.currentIndex + 1 < unique.length) {
+      return startQuestion(st.currentIndex + 1, nowMs);
     }
     return showLeaderboard();
   }
@@ -1202,27 +1323,39 @@ export function createQuizRoom(doc = new Y.Doc()) {
   function prevQuestion(nowMs = Date.now()) {
     const unique = getUniqueQuestions();
     if (unique.length === 0) return { ok: false, reason: "empty_deck" };
-    const curr = Number(metaMap.get("currentIndex")) || 0;
-    const target = Math.max(0, curr - 1);
+    const st = getStage();
+    const target = Math.max(0, st.currentIndex - 1);
     return startQuestion(target, nowMs);
   }
 
   function lockVoting(nowMs = Date.now()) {
-    const phase = metaMap.get("phase");
-    if (phase !== "active") {
-      return { ok: false, reason: "not_active", phase };
+    const st = getStage();
+    if (st.phase !== "active") {
+      return { ok: false, reason: "not_active", phase: st.phase };
     }
     const unique = getUniqueQuestions();
-    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const curr = Math.max(0, Math.min(unique.length - 1, st.currentIndex));
     const q = unique[curr];
     const roundSeq = getRoundSeq();
     doc.transact(() => {
-      metaMap.set("phase", "locked");
-      metaMap.set("questionLockedAt", nowMs);
+      writeStage({
+        phase: "locked",
+        currentIndex: curr,
+        questionStartedAt: st.questionStartedAt,
+        questionLockedAt: nowMs,
+      });
       if (q) {
-        locksMap.set(revealedKey(roundSeq, q.id), {
+        const rKey = revealedKey(roundSeq, q.id);
+        const existingLock = locksMap.get(rKey);
+        const currentResponses = snapshotResponsesForQuestion(roundSeq, q.id);
+        // Merge with any existing lock snapshot so a concurrent empty lock never drops an on-time vote
+        const mergedResponses = {
+          ...(existingLock?.lockedResponses || {}),
+          ...currentResponses,
+        };
+        locksMap.set(rKey, {
           lockedAt: nowMs,
-          lockedResponses: snapshotResponsesForQuestion(roundSeq, q.id),
+          lockedResponses: mergedResponses,
         });
       }
     });
@@ -1230,33 +1363,43 @@ export function createQuizRoom(doc = new Y.Doc()) {
   }
 
   function reopenVoting(nowMs = Date.now()) {
-    const phase = metaMap.get("phase");
-    if (phase !== "locked" && phase !== "revealed") {
-      return { ok: false, reason: "cannot_reopen", phase };
+    const st = getStage();
+    if (st.phase !== "locked" && st.phase !== "revealed") {
+      return { ok: false, reason: "cannot_reopen", phase: st.phase };
     }
     const unique = getUniqueQuestions();
-    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const curr = Math.max(0, Math.min(unique.length - 1, st.currentIndex));
     const q = unique[curr];
-    const rKey = q ? revealedKey(getRoundSeq(), q.id) : null;
+    const roundSeq = getRoundSeq();
+    const rKey = q ? revealedKey(roundSeq, q.id) : null;
     doc.transact(() => {
-      if (rKey) {
+      if (q && rKey) {
+        // Prune any delayed responses that arrived after lock/reveal so they do not materialize on reopen
+        const sealed =
+          (st.phase === "revealed" ? revealedMap.get(rKey)?.lockedResponses : null) ||
+          locksMap.get(rKey)?.lockedResponses ||
+          null;
+        pruneUnsealedResponses(roundSeq, q.id, sealed);
         locksMap.delete(rKey);
-        if (phase === "revealed") revealedMap.delete(rKey);
+        if (st.phase === "revealed") revealedMap.delete(rKey);
       }
-      metaMap.set("phase", "active");
-      metaMap.set("questionStartedAt", nowMs);
-      metaMap.set("questionLockedAt", null);
+      writeStage({
+        phase: "active",
+        currentIndex: curr,
+        questionStartedAt: nowMs,
+        questionLockedAt: null,
+      });
     });
     return { ok: true, phase: "active" };
   }
 
   function revealAnswer(nowMs = Date.now()) {
-    const phase = metaMap.get("phase");
-    if (phase !== "active" && phase !== "locked") {
-      return { ok: false, reason: "invalid_phase", phase };
+    const st = getStage();
+    if (st.phase !== "active" && st.phase !== "locked") {
+      return { ok: false, reason: "invalid_phase", phase: st.phase };
     }
     const unique = getUniqueQuestions();
-    const curr = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const curr = Math.max(0, Math.min(unique.length - 1, st.currentIndex));
     const q = unique[curr];
     if (!q) return { ok: false, reason: "empty_deck" };
     const roundSeq = getRoundSeq();
@@ -1267,12 +1410,16 @@ export function createQuizRoom(doc = new Y.Doc()) {
         ? existingLock.lockedResponses
         : snapshotResponsesForQuestion(roundSeq, q.id);
     doc.transact(() => {
-      if (!metaMap.get("questionLockedAt")) {
-        metaMap.set("questionLockedAt", nowMs);
-      }
-      metaMap.set("phase", "revealed");
+      writeStage({
+        phase: "revealed",
+        currentIndex: curr,
+        questionStartedAt: st.questionStartedAt,
+        questionLockedAt: st.questionLockedAt || nowMs,
+      });
       revealedMap.set(rKey, {
         revealedAt: nowMs,
+        prompt: q.prompt,
+        options: [...q.options],
         correctIndex: q.correctIndex,
         points: q.points,
         lockedResponses: sealedResponses,
@@ -1282,8 +1429,14 @@ export function createQuizRoom(doc = new Y.Doc()) {
   }
 
   function showLeaderboard() {
+    const st = getStage();
     doc.transact(() => {
-      metaMap.set("phase", "leaderboard");
+      writeStage({
+        phase: "leaderboard",
+        currentIndex: st.currentIndex,
+        questionStartedAt: st.questionStartedAt,
+        questionLockedAt: st.questionLockedAt,
+      });
     });
     return { ok: true, phase: "leaderboard" };
   }
@@ -1291,10 +1444,12 @@ export function createQuizRoom(doc = new Y.Doc()) {
   function resetSession() {
     doc.transact(() => {
       clearRoundData();
-      metaMap.set("phase", "lobby");
-      metaMap.set("currentIndex", 0);
-      metaMap.set("questionStartedAt", null);
-      metaMap.set("questionLockedAt", null);
+      writeStage({
+        phase: "lobby",
+        currentIndex: 0,
+        questionStartedAt: null,
+        questionLockedAt: null,
+      });
       metaMap.set("roundSeq", getRoundSeq() + 1);
     });
     return { ok: true, phase: "lobby", roundSeq: getRoundSeq() };
@@ -1309,21 +1464,30 @@ export function createQuizRoom(doc = new Y.Doc()) {
     optionIndices,
     nowMs = Date.now(),
   }) {
-    const phase = metaMap.get("phase");
-    if (phase !== "active") {
-      return { ok: false, reason: "voting_closed", phase };
+    const st = getStage();
+    if (st.phase !== "active") {
+      return { ok: false, reason: "voting_closed", phase: st.phase };
+    }
+    const timerSeconds = Number(metaMap.get("timerSeconds")) || 0;
+    const startedAt = Number(st.questionStartedAt) || 0;
+    if (timerSeconds > 0 && startedAt > 0 && nowMs > startedAt + timerSeconds * 1000) {
+      return { ok: false, reason: "timer_expired", phase: st.phase };
     }
     if (!participantId || typeof participantId !== "string") {
       return { ok: false, reason: "missing_participant" };
     }
     const unique = getUniqueQuestions();
-    const currIndex = Math.max(0, Math.min(unique.length - 1, Number(metaMap.get("currentIndex")) || 0));
+    const currIndex = Math.max(0, Math.min(unique.length - 1, st.currentIndex));
     const question = unique[currIndex];
     if (!question) {
       return { ok: false, reason: "empty_deck" };
     }
     if (questionId && questionId !== question.id) {
       return { ok: false, reason: "question_mismatch" };
+    }
+    const roundSeq = getRoundSeq();
+    if (revealedMap.has(revealedKey(roundSeq, question.id))) {
+      return { ok: false, reason: "voting_closed", phase: "revealed" };
     }
 
     const mode = metaMap.get("mode") || "quiz";
@@ -1349,7 +1513,6 @@ export function createQuizRoom(doc = new Y.Doc()) {
       return { ok: false, reason: "multi_not_allowed" };
     }
 
-    const roundSeq = getRoundSeq();
     const key = responseKey(roundSeq, question.id, participantId);
     const existing = responsesMap.get(key);
 
@@ -1363,9 +1526,8 @@ export function createQuizRoom(doc = new Y.Doc()) {
       return { ok: true, changed: false, updated: false, optionIndices: cleanIndices };
     }
 
-    const startedAt = Number(metaMap.get("questionStartedAt")) || nowMs;
-    const timerSeconds = Number(metaMap.get("timerSeconds")) || 0;
-    const elapsedMs = Math.max(0, nowMs - startedAt);
+    const effectiveStart = startedAt || nowMs;
+    const elapsedMs = Math.max(0, nowMs - effectiveStart);
 
     doc.transact(() => {
       if (!participantsMap.has(participantId)) {

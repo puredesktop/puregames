@@ -1,6 +1,7 @@
 import { VectorArena } from "./VectorArena.jsx";
 import { newVector } from "./lib/vector-wake.mjs";
 import { QuizArena } from "./QuizArena.jsx";
+import { exportQuizState } from "./lib/quiz-room.mjs";
 import "./quiz.css";
 import { HalloweenArena } from "./HalloweenArena.jsx";
 import { newHalloween } from "./lib/halloween.mjs";
@@ -295,7 +296,29 @@ function App({ copy }) {
         throw Error(
           "This game is no longer available. Choose another game from the library."
         );
-      if (create)
+      if (create) {
+        let preparedQuizState;
+        if (s.game === "quiz" && localQuizDoc.current) {
+          const exported = exportQuizState(localQuizDoc.current);
+          if (exported?.meta?.initialized && exported.questions.length > 0) {
+            preparedQuizState = {
+              meta: {
+                ...exported.meta,
+                phase: "lobby",
+                currentIndex: 0,
+                questionStartedAt: null,
+                questionLockedAt: null,
+                hostId: "",
+              },
+              questions: exported.questions,
+              participants: [],
+              responses: [],
+              revealedIds: [],
+              revealedMeta: {},
+              lockedMeta: {},
+            };
+          }
+        }
         await request(
           "write",
           path,
@@ -304,8 +327,11 @@ function App({ copy }) {
             version: 1,
             name: title,
             game: s.game,
+            arena: s.arena,
+            ...(preparedQuizState ? { quizState: preparedQuizState } : {}),
           })
         );
+      }
       const saved = JSON.parse(await request("read", path));
       if (saved.format !== "puregames-room" || saved.version !== 1)
         throw Error("This is not a supported PureGames game.");
@@ -654,6 +680,7 @@ function App({ copy }) {
           remoteDoc={remote?.doc || null}
           localDoc={localQuizDoc.current}
           remote={Boolean(remote)}
+          remoteUser={remote?.user || null}
           code={code}
           id={id}
           peers={peers}
